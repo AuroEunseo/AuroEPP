@@ -214,20 +214,6 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
           <button onClick={() => sendCmd('install_all')} className="btn btn-emerald">
             <Download size={13} /> 대기 전체 설치
           </button>
-          <button
-            onClick={async () => {
-              const blocked = !agent.usb_storage_blocked;
-              if (!confirm(`${agent.hostname} PC의 USB 대용량 저장장치를 ${blocked ? '차단' : '허용'}할까요?`)) return;
-              try {
-                await apiFetch(`/agents/${encodeURIComponent(agent.machine_id)}/usb-storage`, { blocked }, 'PUT');
-                onRefresh();
-              } catch (e) { alert(errorMessage(e)); }
-            }}
-            className={agent.usb_storage_blocked ? 'btn btn-amber' : 'btn btn-ghost'}
-            title="이 PC에만 USB 대용량 저장장치 정책을 적용합니다"
-          >
-            <ShieldOff size={13} /> USB 저장장치 {agent.usb_storage_blocked ? '차단 중' : '차단 설정'}
-          </button>
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
             <button onClick={revokeToken} className="btn btn-amber">
               <ShieldOff size={13} /> 토큰 폐기

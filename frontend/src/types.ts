@@ -41,6 +41,7 @@ export interface Agent {
   reconnect_waiting?: boolean; // 재부팅 명령 후 재연결 확인 중
   upd_ts?: number;
   usb_storage_blocked?: boolean;
+  usb_storage_applied?: boolean | null;
 }
 
 export interface PolicyItem {
@@ -189,8 +190,10 @@ export type MenuKey =
   | 'notifications'
   | 'policy-registry'
   | 'policy-rules'
+  | 'device-usb-policy'
   | 'programs'
   | 'logs'
+  | 'logs-filtered'
   | 'settings';
 
 /** 사내 공용 프로그램 (배포용 설치 파일) */

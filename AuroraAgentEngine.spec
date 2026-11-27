@@ -1,15 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
-import os
-
-ROOT = SPECPATH
-AGENT_DIR = os.path.join(ROOT, 'agent')
 
 
 a = Analysis(
-    [os.path.join(AGENT_DIR, 'service.py')],
-    pathex=[AGENT_DIR],
+    ['C:/Users/김은서/Desktop/Project_etc/PC_Agent/agent/service.py'],
+    pathex=['C:/Users/김은서/Desktop/Project_etc/PC_Agent/agent'],
     binaries=[],
-    datas=[],
+    datas=[('C:/Users/김은서/Desktop/Project_etc/PC_Agent/agent/worker.py', '.')],
     hiddenimports=['worker', 'win32timezone', 'acl', 'win32security'],
     hookspath=[],
     hooksconfig={},

@@ -9,7 +9,7 @@ type UpdateRow = { machine_id: string; hostname: string; kb: string; title: stri
 
 /** 4. 로그 관리 (이벤트 로그 검색 + 콘솔 접속 로그) */
 export const LogsPage: React.FC = () => {
-  const { state, fetchState } = useConsole();
+  const { state, fetchState, lastRefreshed } = useConsole();
   const [logSearch, setLogSearch] = useState('');
   const [endpointRows, setEndpointRows] = useState<EndpointRow[]>([]);
   const [updateRows, setUpdateRows] = useState<UpdateRow[]>([]);
@@ -24,7 +24,7 @@ export const LogsPage: React.FC = () => {
       setUpdateRows(updates.rows || []);
     } catch { /* 기존 이벤트 로그는 계속 표시 */ }
   };
-  useEffect(() => { loadSpecialLogs(); }, []);
+  useEffect(() => { loadSpecialLogs(); }, [lastRefreshed]);
   const filteredEvents = state.events.filter((ev) => {
     if (!logSearch.trim()) return true;
     const q = logSearch.toLowerCase();
@@ -35,7 +35,7 @@ export const LogsPage: React.FC = () => {
     <>
       <div className="page-header">
         <div>
-          <h2 className="page-title">감사 및 에이전트 로그 관리</h2>
+          <h2 className="page-title">종합 콘솔 로그</h2>
           <p className="page-desc">
             콘솔 정책 배포 이력, 에이전트 승인·종료 보고, 패치 설치 결과를 검색하고 추적합니다.
           </p>

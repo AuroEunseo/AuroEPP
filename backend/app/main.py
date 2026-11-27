@@ -636,6 +636,8 @@ def agent_checkin(
         rtype = str(r.get("type"))
         ok = bool(r.get("ok"))
         out = str(r.get("out", ""))
+        if rtype == "usb_storage_policy":
+            agent.usb_storage_applied = bool(agent.usb_storage_blocked) if ok else None
         log_event(db, agent.hostname, f"{'OK' if ok else 'FAIL'} [{rtype}]: {out}")
 
         if rtype == "reg_rollback" and r.get("ref"):
@@ -951,9 +953,10 @@ def presence(db: Session = Depends(get_db)):
         sig.update(f"{r.machine_id}|{r.status}|{r.upd_ts}|{r.hist_ts}|{r.applied_hash}|{r.ring}|"
                    f"{bool(r.reconnect_watch_since)}".encode())
     max_event = db.query(func.max(EventLog.id)).scalar() or 0
+    max_endpoint_log = db.query(func.max(EndpointLog.id)).scalar() or 0
     cmd_count = db.query(func.count(AgentCommand.id)).scalar() or 0
     notif_count = db.query(func.count(Notification.id)).scalar() or 0
-    sig.update(f"{max_event}|{cmd_count}|{notif_count}".encode())
+    sig.update(f"{max_event}|{max_endpoint_log}|{cmd_count}|{notif_count}".encode())
     return {
         "now": time.time(),
         "rev": sig.hexdigest()[:16],
@@ -1068,6 +1071,7 @@ def _serialize_agent(a: Agent, pol_dict: dict, now: float) -> dict:
         "boot_ts": a.boot_ts,
         "reconnect_waiting": bool(a.reconnect_watch_since),
         "usb_storage_blocked": bool(a.usb_storage_blocked),
+        "usb_storage_applied": a.usb_storage_applied,
     }
 
 
@@ -1398,6 +1402,27 @@ def change_agent_ring(machine_id: str, req: RingChangeRequest, db: Session = Dep
 
 @app.post("/api/policies", dependencies=ADMIN_DEPS)
 def save_policy(req: PolicySaveRequest, db: Session = Depends(get_db)):
+    if len(req.items) > 1000:
+        raise HTTPException(status_code=400, detail="정책 항목은 그룹당 1000개까지 등록할 수 있습니다.")
+    for item in req.items:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail="정책 항목 형식이 올바르지 않습니다.")
+        path = str(item.get("path") or "")
+        name = str(item.get("name") or "")
+        op = item.get("op")
+        if (not path.upper().startswith(POLICY_ROOT) or len(path) > 512 or
+                "\x00" in path or "/" in path or not name or len(name) > 256 or "\x00" in name):
+            raise HTTPException(status_code=400, detail="레지스트리 경로 또는 값 이름이 허용 범위를 벗어났습니다.")
+        if op == "delete":
+            continue
+        if op not in (None, "") or item.get("type") not in ("DWORD", "SZ"):
+            raise HTTPException(status_code=400, detail="레지스트리 작업 또는 형식이 올바르지 않습니다.")
+        value = item.get("value")
+        if item["type"] == "DWORD":
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 4294967295:
+                raise HTTPException(status_code=400, detail="DWORD 값은 0~4294967295 범위의 정수여야 합니다.")
+        elif not isinstance(value, str) or len(value) > 4096:
+            raise HTTPException(status_code=400, detail="문자열 레지스트리 값은 4096자 이내여야 합니다.")
     pol = db.query(Policy).filter(Policy.ring == req.ring).first()
     if not pol:
         pol = Policy(ring=req.ring)

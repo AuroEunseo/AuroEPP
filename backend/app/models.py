@@ -46,6 +46,7 @@ class Agent(Base):
     software_json = Column(Text, default="[]", server_default="[]")
     software_ts = Column(Float, nullable=True)
     usb_storage_blocked = Column(Boolean, default=False, server_default="0")
+    usb_storage_applied = Column(Boolean, nullable=True)
 
     commands = relationship("AgentCommand", back_populates="agent", cascade="all, delete-orphan")
     reg_changes = relationship("RegistryChange", back_populates="agent", cascade="all, delete-orphan")

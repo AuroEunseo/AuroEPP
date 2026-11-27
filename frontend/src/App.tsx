@@ -12,6 +12,8 @@ import { KbRulesPage } from './pages/KbRulesPage';
 import { ProgramsPage } from './pages/ProgramsPage';
 import { NotificationsPage } from './pages/NotificationsPage';
 import { LogsPage } from './pages/LogsPage';
+import { FilteredLogsPage } from './pages/FilteredLogsPage';
+import { UsbStoragePolicyPage } from './pages/UsbStoragePolicyPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { useToast } from './hooks/useToast';
 import { useTheme } from './hooks/useTheme';
@@ -29,9 +31,11 @@ const PAGES: Record<MenuKey, React.ReactNode> = {
   'pcs-rejected': <RejectedPcsPage />,
   'policy-registry': <PolicyRegistryPage />,
   'policy-rules': <KbRulesPage />,
+  'device-usb-policy': <UsbStoragePolicyPage />,
   programs: <ProgramsPage />,
   notifications: <NotificationsPage />,
   logs: <LogsPage />,
+  'logs-filtered': <FilteredLogsPage />,
   settings: <SettingsPage />,
 };
 

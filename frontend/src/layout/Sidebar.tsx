@@ -1,22 +1,28 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, ChevronDown, ChevronRight, LayoutDashboard, Monitor, Package, Settings, Shield, Terminal } from 'lucide-react';
+import { Bell, ChevronDown, ChevronRight, HardDrive, LayoutDashboard, Monitor, Package, Settings, Shield, Terminal } from 'lucide-react';
 import { useConsole } from '../context/ConsoleContext';
 import { THEMES } from '../constants/themes';
 import logoUrl from '../assets/ac1.png';
 
 const PC_MENUS = ['pcs-managed', 'pcs-pending', 'pcs-rejected'];
 const POLICY_MENUS = ['policy-registry', 'policy-rules'];
+const DEVICE_SECURITY_MENUS = ['device-usb-policy'];
+const LOG_MENUS = ['logs', 'logs-filtered'];
 
 /** 좌측 고정 사이드바 메뉴 */
 export const Sidebar: React.FC = () => {
   const { state, activeMenu, navigate, username, theme } = useConsole();
   const [pcMenuOpen, setPcMenuOpen] = useState(true);
   const [policyMenuOpen, setPolicyMenuOpen] = useState(true);
+  const [deviceMenuOpen, setDeviceMenuOpen] = useState(true);
+  const [logsMenuOpen, setLogsMenuOpen] = useState(true);
 
   // 다른 화면에서 하위 메뉴 페이지로 이동하면 해당 메뉴 그룹을 펼친다
   useEffect(() => {
     if (PC_MENUS.includes(activeMenu)) setPcMenuOpen(true);
     if (POLICY_MENUS.includes(activeMenu)) setPolicyMenuOpen(true);
+    if (DEVICE_SECURITY_MENUS.includes(activeMenu)) setDeviceMenuOpen(true);
+    if (LOG_MENUS.includes(activeMenu)) setLogsMenuOpen(true);
   }, [activeMenu]);
 
   const agents = state.agents;
@@ -24,6 +30,7 @@ export const Sidebar: React.FC = () => {
   const rejected = state.rejected_agents || [];
   const notifCount = state.notification_count || 0;
   const isPcMenuActive = PC_MENUS.includes(activeMenu);
+  const isLogsMenuActive = LOG_MENUS.includes(activeMenu);
 
   return (
     <aside className="sidebar">
@@ -33,6 +40,7 @@ export const Sidebar: React.FC = () => {
           <h1 className="brand-title">Endpoint Control</h1>
           <p className="brand-sub">오로라 관제 콘솔</p>
         </div>
+
       </div>
 
       <nav className="nav-section">
@@ -147,6 +155,25 @@ export const Sidebar: React.FC = () => {
           )}
         </div>
 
+        {/* 장치 보안 */}
+        <div>
+          <button
+            className={`nav-item ${DEVICE_SECURITY_MENUS.includes(activeMenu) ? 'active' : ''}`}
+            onClick={() => {
+              setDeviceMenuOpen((o) => !o);
+              if (!DEVICE_SECURITY_MENUS.includes(activeMenu)) navigate('device-usb-policy');
+            }}
+          >
+            <span className="nav-item-left"><HardDrive size={16} /><span>장치 보안</span></span>
+            {deviceMenuOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </button>
+          {deviceMenuOpen && <div className="nav-sub-group">
+            <button className={`nav-sub-item ${activeMenu === 'device-usb-policy' ? 'active' : ''}`} onClick={() => navigate('device-usb-policy')}>
+              USB 차단 정책
+            </button>
+          </div>}
+        </div>
+
         <button
           className={`nav-item ${activeMenu === 'programs' ? 'active' : ''}`}
           onClick={() => navigate('programs')}
@@ -168,15 +195,19 @@ export const Sidebar: React.FC = () => {
           {notifCount > 0 && <span className="badge-count">{notifCount}</span>}
         </button>
 
-        <button
-          className={`nav-item ${activeMenu === 'logs' ? 'active' : ''}`}
-          onClick={() => navigate('logs')}
-        >
-          <span className="nav-item-left">
-            <Terminal size={16} />
-            <span>로그 관리</span>
-          </span>
-        </button>
+        <div>
+          <button className={`nav-item ${isLogsMenuActive ? 'active' : ''}`} onClick={() => {
+            setLogsMenuOpen((o) => !o);
+            if (!isLogsMenuActive) navigate('logs');
+          }}>
+            <span className="nav-item-left"><Terminal size={16} /><span>로그 관리</span></span>
+            {logsMenuOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </button>
+          {logsMenuOpen && <div className="nav-sub-group">
+            <button className={`nav-sub-item ${activeMenu === 'logs' ? 'active' : ''}`} onClick={() => navigate('logs')}>종합 콘솔 로그</button>
+            <button className={`nav-sub-item ${activeMenu === 'logs-filtered' ? 'active' : ''}`} onClick={() => navigate('logs-filtered')}>필터 로그</button>
+          </div>}
+        </div>
 
         <button
           className={`nav-item ${activeMenu === 'settings' ? 'active' : ''}`}

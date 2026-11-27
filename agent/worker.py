@@ -106,7 +106,6 @@ class AgentWorker:
         self.software_dirty = True  # 설치 프로그램 목록을 다음 체크인 때 보고할지
         self.pending_progress: list[dict] = []  # 전송 실패한 배포 결과 (다음 체크인 전에 재전송)
         self.pending_endpoint_events: list[dict] = []
-        self.last_endpoint_poll = 0.0
         self.usb_policy_state: bool | None = None
         # 서비스 시작 시 데이터 폴더 권한 점검에서 발견한 경고 → 첫 체크인 때 콘솔 알림으로 보고
         try:
@@ -285,6 +284,22 @@ class AgentWorker:
         상태값을 두 스레드가 동시에 건드리는 경쟁 조건이 생기지 않는다.
         """
         self.wake_event.set()
+
+    def _queue_endpoint_events(self, events: list[dict]):
+        if not events:
+            return
+        with self.lock:
+            self.pending_endpoint_events.extend(events)
+            self.pending_endpoint_events = self.pending_endpoint_events[-500:]
+        if self.usb_policy_state is True and any(
+            e.get("category") == "removable_storage" and e.get("event") == "connected" for e in events
+        ):
+            ok, message = endpoint_telemetry.apply_usb_storage_policy(True)
+            self.usb_policy_state = True if ok else None
+            if message:
+                with self.lock:
+                    self.cmd_results.append({"type": "usb_storage_policy", "ok": ok, "out": message})
+        self.sync_once()
 
     def _wait(self, timeout: float):
         """timeout 동안 대기하되 서비스 중지 또는 즉시 동기화 요청 시 바로 깨어남"""
@@ -479,6 +494,7 @@ class AgentWorker:
     def run(self):
         threading.Thread(target=self._bg_worker, daemon=True).start()
         threading.Thread(target=self._pkg_worker, daemon=True).start()
+        endpoint_telemetry.start_event_monitor(self.stop_event, self._queue_endpoint_events)
         hw_specs = self.get_hardware_specs()
         log.info("에이전트 시작 (버전 %s, 서버 %s, 부팅 시각 %s)", AGENT_VER, load_server_url(),
                  time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(get_boot_ts() or 0)))
@@ -510,12 +526,7 @@ class AgentWorker:
                         self.cmd_results.clear()
 
                     reg_payload = list(self.pending_reg_changes)
-
-                if time.time() - self.last_endpoint_poll >= 10:
-                    self.last_endpoint_poll = time.time()
-                    self.pending_endpoint_events.extend(endpoint_telemetry.collect_changes())
-                    self.pending_endpoint_events = self.pending_endpoint_events[-500:]
-                endpoint_payload = list(self.pending_endpoint_events)
+                    endpoint_payload = list(self.pending_endpoint_events)[:100]
 
                 self._flush_progress()
                 software_payload = None
@@ -596,17 +607,19 @@ class AgentWorker:
                     if endpoint_payload:
                         sent_keys = {(x.get("category"), x.get("event"), x.get("ts"),
                                       json.dumps(x.get("details", {}), sort_keys=True)) for x in endpoint_payload}
-                        self.pending_endpoint_events = [x for x in self.pending_endpoint_events if
-                            (x.get("category"), x.get("event"), x.get("ts"),
-                             json.dumps(x.get("details", {}), sort_keys=True)) not in sent_keys]
+                        with self.lock:
+                            self.pending_endpoint_events = [x for x in self.pending_endpoint_events if
+                                (x.get("category"), x.get("event"), x.get("ts"),
+                                 json.dumps(x.get("details", {}), sort_keys=True)) not in sent_keys]
 
                     desired_usb_block = bool(res.get("usb_storage_blocked", False))
                     if desired_usb_block != self.usb_policy_state:
                         ok, message = endpoint_telemetry.apply_usb_storage_policy(desired_usb_block)
                         self.usb_policy_state = desired_usb_block if ok else None
-                        if message:
-                            with self.lock:
-                                self.cmd_results.append({"type": "usb_storage_policy", "ok": ok, "out": message})
+                        with self.lock:
+                            self.cmd_results.append({"type": "usb_storage_policy", "ok": ok,
+                                                     "out": message or "USB 저장장치 정책 상태 확인 완료"})
+                        self.wake_event.set()
 
                     # Process server commands
                     for cmd in res.get("commands", []):

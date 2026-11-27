@@ -3,12 +3,12 @@ import { apiFetch, getSessionToken } from '../api';
 import { Agent, DashboardState, Presence } from '../types';
 import { Phase } from './useAuthFlow';
 
-const POLL_MS = 10_000;
+const POLL_MS = 2_000;
 const FULL_REFRESH_MS = 5 * 60 * 1000;
 
 /**
  * 콘솔 데이터 갱신
- *  - 10초마다 /presence (가벼운 응답): PC 온라인/오프라인 표시와 알림 수만 갱신
+ *  - 2초마다 /presence (가벼운 응답): 온라인 상태와 에이전트 이벤트 발생 여부를 확인
  *  - 서버 데이터가 바뀌었을 때(rev 변경) 또는 5분이 지났을 때만 전체 상태(/state)를 다시 받음
  *  - 사용자가 명령·설정을 바꾸면 각 동작에서 fetchState()로 즉시 갱신
  *  - 열려 있는 PC 상세(activeAgent)도 함께 최신 값으로 맞춘다
