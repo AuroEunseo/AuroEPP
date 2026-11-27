@@ -52,6 +52,7 @@ class Agent(Base):
     usb_mode_applied = Column(String(16), nullable=True)  # 에이전트가 적용을 확인한 모드
     usb_temp_until = Column(Float, nullable=True)  # 임시 허용 종료 시각
     usb_temp_prev = Column(String(16), default="", server_default="")  # 임시 허용 종료 후 돌아갈 모드
+    usb_apply_msg = Column(String(256), default="", server_default="")  # 마지막 정책 적용 실패 사유 (성공 시 빈 값)
     board_serial = Column(String(128), default="", server_default="")  # 메인보드 시리얼
 
     commands = relationship("AgentCommand", back_populates="agent", cascade="all, delete-orphan")
@@ -126,6 +127,10 @@ class SoftwarePackage(Base):
     self_approval = Column(Boolean, default=False)  # True: 관리자 승인 후 설치 / False: 누르면 바로 설치
     icon_type = Column(String(8), default="")  # png | ico ('' = 아이콘 없음)
     icon_rev = Column(Integer, default=0)  # 아이콘 교체 시 증가 (화면 캐시 갱신용)
+    # 업로드 시 검사 결과: sig_status = valid | unsigned | invalid | unknown(Windows 아닌 서버 등)
+    sig_status = Column(String(16), default="")
+    sig_signer = Column(String(256), default="")
+    av_status = Column(String(16), default="")  # clean | detected | skipped
     created_by = Column(String(64), default="")
     created_at = Column(Float, default=time.time)
     updated_at = Column(Float, default=time.time)

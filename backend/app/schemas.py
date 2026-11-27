@@ -19,6 +19,7 @@ class RingChangeRequest(BaseModel):
 class PolicySaveRequest(BaseModel):
     ring: str
     items: List[Dict[str, Any]]
+    confirm_risky: bool = False  # 보안 기능을 끄는 정책 값이 포함돼도 저장 (콘솔에서 한 번 더 확인한 경우)
 
 class RuleRequest(BaseModel):
     kb: str

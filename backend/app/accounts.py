@@ -11,7 +11,9 @@
 - 권한(role): admin(관리자: 계정 관리 포함 전체) | operator(운영자: 계정 관리 제외 전체)
 - 최초 실행 시 admin 계정을 만들고 임시 비밀번호를 initial_admin_password.txt 에 기록
   → 첫 로그인 후 비밀번호를 변경하면 파일은 자동 삭제
-- 로그인 5회 연속 실패 시 해당 (계정, IP) 조합을 5분간 잠금
+- 로그인 5회 연속 실패 시 해당 (계정, IP) 조합을 5분간 잠금, IP와 관계없이 계정에 15분간 20회 실패 시 계정 잠금
+  (실패 기록은 계정 DB에 저장 → 서버 재시작 후에도 유지)
+- 세션은 마지막 사용 후 SESSION_HOURS, 로그인 후 최대 SESSION_MAX_HOURS 가 지나면 끝남
 
 ※ 키가 같은 서버 PC에 있으므로, 서버 PC의 관리자 권한을 가진 사람은 복호화할 수 있다.
    이 암호화는 DB 파일·백업이 외부로 유출됐을 때를 대비한 것이다.
@@ -32,7 +34,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .database import BASE_DIR
 from .keystore import unwrap_key as _unwrap_key, wrap_key as _wrap_key
-from .settings import SESSION_HOURS
+from .settings import LOGIN_ACCOUNT_LOCK_SEC, LOGIN_ACCOUNT_MAX_FAILS, SESSION_HOURS, SESSION_MAX_HOURS
 
 ACCOUNTS_DB = os.path.join(BASE_DIR, "aurora_accounts.db")
 KEY_FILE = os.path.join(BASE_DIR, "accounts.key")
@@ -48,7 +50,6 @@ ROLE_LABEL = {"admin": "관리자", "operator": "운영자"}
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
 
 _lock = threading.RLock()
-_fail_counter: dict[tuple[str, str], list[float]] = {}
 _key_cache: bytes | None = None
 
 
@@ -144,6 +145,8 @@ def _create_tables(c: sqlite3.Connection) -> None:
             last_used   REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS login_fails (k TEXT NOT NULL, ts REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS ix_login_fails_k ON login_fails(k);
         """
     )
 
@@ -217,32 +220,72 @@ def _get_row(c, username: str):
 # ==========================================================
 # 로그인 / 세션
 # ==========================================================
-def _is_locked(username: str, ip: str) -> bool:
+def _fail_keys(username: str, ip: str) -> tuple[str, str]:
+    uk = _user_key((username or "").strip().lower() or "-")
+    return f"{uk}|{ip}", f"{uk}|*"
+
+
+def _lock_state(c, username: str, ip: str) -> str:
+    """'' | 'ip' | 'account' — 잠금 종류"""
     now = time.time()
-    k = ((username or "").strip().lower(), ip)
-    fails = [t for t in _fail_counter.get(k, []) if now - t < LOCK_SEC]
-    _fail_counter[k] = fails
-    return len(fails) >= MAX_FAILS
+    k_ip, k_acc = _fail_keys(username, ip)
+    c.execute("DELETE FROM login_fails WHERE ts < ?", (now - max(LOCK_SEC, LOGIN_ACCOUNT_LOCK_SEC),))
+    n_ip = c.execute("SELECT COUNT(*) FROM login_fails WHERE k=? AND ts>=?", (k_ip, now - LOCK_SEC)).fetchone()[0]
+    if n_ip >= MAX_FAILS:
+        return "ip"
+    n_acc = c.execute("SELECT COUNT(*) FROM login_fails WHERE k=? AND ts>=?",
+                      (k_acc, now - LOGIN_ACCOUNT_LOCK_SEC)).fetchone()[0]
+    return "account" if n_acc >= LOGIN_ACCOUNT_MAX_FAILS else ""
+
+
+LOCK_MSG = {
+    "ip": "로그인 실패가 반복되어 5분간 잠겼습니다. 잠시 후 다시 시도하세요.",
+    "account": "여러 곳에서 로그인 실패가 반복되어 이 계정을 15분간 잠갔습니다. 관리자에게 문의하세요.",
+}
+
+
+def lock_kind(username: str, ip: str) -> str:
+    with _lock, _conn() as c:
+        return _lock_state(c, username, ip)
+
+
+def lock_remaining(username: str, ip: str) -> int:
+    """잠금이 풀리기까지 남은 초 (잠기지 않았으면 0)"""
+    now = time.time()
+    k_ip, k_acc = _fail_keys(username, ip)
+    with _lock, _conn() as c:
+        st = _lock_state(c, username, ip)
+        if not st:
+            return 0
+        if st == "ip":
+            rows = [r[0] for r in c.execute("SELECT ts FROM login_fails WHERE k=? AND ts>=? ORDER BY ts DESC",
+                                             (k_ip, now - LOCK_SEC)).fetchall()]
+            return int(rows[MAX_FAILS - 1] + LOCK_SEC - now) + 1 if len(rows) >= MAX_FAILS else 0
+        rows = [r[0] for r in c.execute("SELECT ts FROM login_fails WHERE k=? AND ts>=? ORDER BY ts DESC",
+                                         (k_acc, now - LOGIN_ACCOUNT_LOCK_SEC)).fetchall()]
+        return int(rows[LOGIN_ACCOUNT_MAX_FAILS - 1] + LOGIN_ACCOUNT_LOCK_SEC - now) + 1 \
+            if len(rows) >= LOGIN_ACCOUNT_MAX_FAILS else 0
 
 
 def authenticate(username: str, password: str, ip: str) -> tuple[bool, str, bool]:
     """(성공여부, 메시지, 비밀번호 변경 필요 여부)"""
-    k = ((username or "").strip().lower(), ip)
-    with _lock:
-        if _is_locked(username, ip):
-            return False, "로그인 실패가 반복되어 5분간 잠겼습니다. 잠시 후 다시 시도하세요.", False
-        with _conn() as c:
-            row = _get_row(c, username)
+    with _lock, _conn() as c:
+        st = _lock_state(c, username, ip)
+        if st:
+            return False, LOCK_MSG[st], False
+        row = _get_row(c, username)
         if not row or not _check_secret(row["secret_enc"], password):
-            _fail_counter.setdefault(k, []).append(time.time())
+            now = time.time()
+            c.executemany("INSERT INTO login_fails(k, ts) VALUES (?,?)",
+                          [(k, now) for k in _fail_keys(username, ip)])
             return False, "아이디 또는 비밀번호가 올바르지 않습니다.", False
-        _fail_counter.pop(k, None)
+        c.execute("DELETE FROM login_fails WHERE k=?", (_fail_keys(username, ip)[0],))
         return True, "OK", bool(row["must_change"])
 
 
 def is_locked_out(username: str, ip: str) -> bool:
-    with _lock:
-        return _is_locked(username, ip)
+    with _lock, _conn() as c:
+        return bool(_lock_state(c, username, ip))
 
 
 def canonical_username(username: str) -> str:
@@ -269,13 +312,13 @@ def get_session_user(token: str) -> dict | None:
     now = time.time()
     with _lock, _conn() as c:
         row = c.execute(
-            "SELECT s.last_used, a.username_enc, a.must_change, a.role FROM sessions s "
+            "SELECT s.last_used, s.created_at, a.username_enc, a.must_change, a.role FROM sessions s "
             "JOIN accounts a ON a.user_key = s.user_key WHERE s.token_hash=?",
             (_sha(token),),
         ).fetchone()
         if not row:
             return None
-        if now - row["last_used"] > SESSION_HOURS * 3600:
+        if now - row["last_used"] > SESSION_HOURS * 3600 or now - row["created_at"] > SESSION_MAX_HOURS * 3600:
             c.execute("DELETE FROM sessions WHERE token_hash=?", (_sha(token),))
             return None
         if now - row["last_used"] > 60:
@@ -294,7 +337,9 @@ def delete_session(token: str) -> None:
 
 def purge_expired_sessions() -> None:
     with _lock, _conn() as c:
-        c.execute("DELETE FROM sessions WHERE last_used < ?", (time.time() - SESSION_HOURS * 3600,))
+        now = time.time()
+        c.execute("DELETE FROM sessions WHERE last_used < ? OR created_at < ?",
+                  (now - SESSION_HOURS * 3600, now - SESSION_MAX_HOURS * 3600))
 
 
 # ==========================================================

@@ -14,6 +14,7 @@ const norm = (t) =>
     .replace(/:\d{4,5}\b/g, ':<PORT>')
     .replace(/포트 \d+/g, '포트 <PORT>')
     .replace(/서명 키 [A-Za-z0-9+/=]+…/g, '서명 키 <KEY>…')
+    .replace(/\b[0-9a-f]{4}( [0-9a-f]{4}){7,}\b/g, '<FP>') // 서명 키·인증서 지문 (실행마다 새 키)
     .replace(/[ \t]+/g, ' ')
     .trim();
 

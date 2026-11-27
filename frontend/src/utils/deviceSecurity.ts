@@ -32,7 +32,7 @@ export const CATEGORY_LABEL: Record<string, string> = {
 const EVENT_LABEL: Record<string, Record<string, string>> = {
   file_transfer: { write: '파일 쓰기', delete: '파일 삭제' },
   removable_storage: { connected: '연결', disconnected: '분리', blocked: '차단됨', readonly: '읽기 전용 적용' },
-  network: { connected: '연결', disconnected: '연결 끊김' },
+  network: { connected: '연결', disconnected: '연결 끊김', ip_changed: 'IP 변경' },
 };
 
 export const eventLabel = (category: string, event: string) => EVENT_LABEL[category]?.[event] || event;
@@ -64,7 +64,8 @@ export function describeEndpoint(row: { category: string; details: Record<string
   }
   if (row.category === 'network') {
     const type = d.connection_type === 'wifi' ? 'Wi-Fi' : '유선';
-    return [type, d.ssid || d.profile, d.interface].filter(Boolean).join(' · ');
+    const ip = d.ipv4 ? `IP ${d.ipv4}${d.previous_ipv4 ? ` (이전 ${d.previous_ipv4})` : ''}` : '';
+    return [type, d.ssid || d.profile, d.interface, ip].filter(Boolean).join(' · ');
   }
   return Object.values(d).join(' ');
 }
@@ -72,8 +73,10 @@ export function describeEndpoint(row: { category: string; details: Record<string
 /** CSV 내보내기 (엑셀에서 한글이 깨지지 않도록 BOM 포함) */
 export function downloadCsv(filename: string, header: string[], rows: (string | number)[][]) {
   const esc = (v: string | number) => {
-    const s = String(v ?? '');
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    let s = String(v ?? '');
+    // 엑셀 수식 주입 방지: =, +, -, @, 탭/CR 로 시작하는 값은 앞에 ' 를 붙여 글자로 취급
+    if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const text = '﻿' + [header, ...rows].map((r) => r.map(esc).join(',')).join('\r\n');
   const a = document.createElement('a');

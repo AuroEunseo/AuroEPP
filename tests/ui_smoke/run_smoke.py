@@ -83,7 +83,9 @@ def seed(srv_dir):
     call("/api/rules", {"kb": "KB5011111", "ring": "*", "action": "block", "note": "합성 규칙"}, t)
     call("/api/rings", {"ring": "ring-test", "copy_from": "ring1"}, t)
     # 합성 설치 파일 1개 등록 (실제 프로그램 아님, 내용은 고정된 더미 바이트)
-    req = urllib.request.Request(BASE + "/api/packages/upload", data=b"AURORA-SMOKE-DUMMY-INSTALLER" * 1000,
+    # 업로드 형식 검사(PE 헤더)를 통과하는 최소 헤더 + 고정 더미 바이트 (실행 가능한 프로그램 아님)
+    dummy = b"MZ" + b"\0" * 58 + (64).to_bytes(4, "little") + b"PE\0\0" + b"AURORA-SMOKE-DUMMY-INSTALLER" * 1000
+    req = urllib.request.Request(BASE + "/api/packages/upload", data=dummy,
                                  headers={"X-Session-Token": t, "X-File-Name": "SampleTool-1.2.0-setup.exe",
                                           "Content-Type": "application/octet-stream"})
     with urllib.request.urlopen(req, timeout=15) as r:

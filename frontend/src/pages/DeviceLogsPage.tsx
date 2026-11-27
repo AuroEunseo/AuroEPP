@@ -8,7 +8,10 @@ type Cat = 'file_transfer' | 'removable_storage' | 'network' | 'all';
 
 /** 장치 보안 › 파일 반출 기록: 이동식 저장장치 파일 쓰기·삭제, 저장장치 연결/차단, 네트워크 연결 기록 */
 export const DeviceLogsPage: React.FC = () => {
-  const { state } = useConsole();
+  const { state, role } = useConsole();
+  const isAdmin = role === 'admin';
+  const [meta, setMeta] = useState<{ masked?: boolean; latency?: Record<string, string> }>({});
+  const [range, setRange] = useState<'all' | '1' | '7' | '30' | 'custom'>('7');
   const [rows, setRows] = useState<EndpointRow[]>([]);
   const [cat, setCat] = useState<Cat>('file_transfer');
   const [pc, setPc] = useState('');
@@ -20,28 +23,39 @@ export const DeviceLogsPage: React.FC = () => {
   const load = useCallback(async () => {
     setBusy(true);
     try {
-      const qs = new URLSearchParams({ limit: '2000' });
+      const qs = new URLSearchParams({ limit: '5000' });
       if (cat !== 'all') qs.set('category', cat);
       if (pc) qs.set('machine_id', pc);
-      const r = await apiFetch<{ rows: EndpointRow[] }>(`/endpoint-logs?${qs.toString()}`);
+      // 기간은 서버에서 거른다 (오래된 기록이 상한에 밀려 빠지지 않도록)
+      if (range !== 'all' && range !== 'custom') {
+        const d = new Date();
+        d.setHours(0, 0, 0, 0);
+        d.setDate(d.getDate() - (Number(range) - 1));
+        qs.set('since', String(d.getTime() / 1000));
+      } else if (range === 'custom') {
+        const ok = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v);
+        if (ok(from)) qs.set('since', String(new Date(`${from}T00:00:00`).getTime() / 1000));
+        if (ok(to)) qs.set('until', String(new Date(`${to}T23:59:59`).getTime() / 1000 + 1));
+      }
+      const r = await apiFetch<{ rows: EndpointRow[]; masked?: boolean; latency?: Record<string, string> }>(
+        `/endpoint-logs?${qs.toString()}`);
       setRows(r.rows || []);
+      setMeta({ masked: r.masked, latency: r.latency });
     } catch (e) {
       alert(errorMessage(e));
     } finally {
       setBusy(false);
     }
-  }, [cat, pc]);
+  }, [cat, pc, range, from, to]);
   useEffect(() => {
     load();
   }, [load]);
 
   const filtered = useMemo(() => {
-    const fromTs = from ? new Date(`${from}T00:00:00`).getTime() / 1000 : 0;
-    const toTs = to ? new Date(`${to}T23:59:59`).getTime() / 1000 : Number.MAX_SAFE_INTEGER;
     const q = query.trim().toLowerCase();
-    return rows.filter((r) => r.ts >= fromTs && r.ts <= toTs &&
-      (!q || `${r.hostname} ${describeEndpoint(r)} ${r.details.user || ''} ${r.details.process || ''}`.toLowerCase().includes(q)));
-  }, [rows, query, from, to]);
+    return rows.filter((r) =>
+      !q || `${r.hostname} ${describeEndpoint(r)} ${r.details.user || ''} ${r.details.process || ''}`.toLowerCase().includes(q));
+  }, [rows, query]);
 
   const exportCsv = () => {
     downloadCsv(`AURORA_장치기록_${new Date().toISOString().slice(0, 10)}.csv`,
@@ -64,7 +78,9 @@ export const DeviceLogsPage: React.FC = () => {
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button onClick={exportCsv} disabled={!filtered.length} className="btn btn-ghost"><Download size={13} /> CSV 내보내기</button>
+          {isAdmin && (
+            <button onClick={exportCsv} disabled={!filtered.length} className="btn btn-ghost"><Download size={13} /> CSV 내보내기</button>
+          )}
           <button onClick={load} disabled={busy} className="btn btn-ghost"><RefreshCw size={13} /> 새로고침</button>
         </div>
       </div>
@@ -82,11 +98,26 @@ export const DeviceLogsPage: React.FC = () => {
             <Search size={14} />
             <input className="input-dark" placeholder="파일명 · 장치 · 사용자 · SSID" value={query} onChange={(e) => setQuery(e.target.value)} />
           </div>
-          <input aria-label="시작일" className="input-dark" type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
-          <input aria-label="종료일" className="input-dark" type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+          <div className="chip-group" aria-label="기간">
+            {([['1', '오늘'], ['7', '최근 7일'], ['30', '30일'], ['custom', '기간 지정']] as const).map(([k, l]) => (
+              <button key={k} className={`chip ${range === k ? 'on' : ''}`} onClick={() => setRange(k)}>{l}</button>
+            ))}
+          </div>
+          {range === 'custom' && (
+            <>
+              <input aria-label="시작일 (YYYY-MM-DD)" className="input-dark" style={{ width: 120 }} placeholder="시작 2026-11-01"
+                pattern="\d{4}-\d{2}-\d{2}" value={from} onChange={(e) => setFrom(e.target.value.trim())} />
+              <input aria-label="종료일 (YYYY-MM-DD)" className="input-dark" style={{ width: 120 }} placeholder="종료 2026-11-30"
+                pattern="\d{4}-\d{2}-\d{2}" value={to} onChange={(e) => setTo(e.target.value.trim())} />
+            </>
+          )}
           <span className="page-desc" style={{ marginLeft: 'auto' }}>{filtered.length}건</span>
         </div>
 
+        <div className="hint-row">
+          {cat !== 'all' && meta.latency?.[cat] && <span>수집 지연: {meta.latency[cat]}</span>}
+          {meta.masked && <span>운영자 계정에는 사용자 계정명이 일부 가려져 표시됩니다 (CSV 내보내기는 관리자 전용)</span>}
+        </div>
         <div className="table-wrap" style={{ maxHeight: 620, overflowY: 'auto' }}>
           <table className="data-table log-table">
             <thead>

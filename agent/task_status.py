@@ -10,7 +10,8 @@ import time
 
 from config import DATA_DIR
 
-TASKS_FILE = os.path.join(DATA_DIR, "tasks.json")
+PUBLIC_DIR = os.path.join(DATA_DIR, "public")  # 표준 사용자 트레이도 읽을 수 있는 폴더 (비밀값 없음)
+TASKS_FILE = os.path.join(PUBLIC_DIR, "tasks.json")
 KEEP_FINISHED = 15
 
 
@@ -69,7 +70,7 @@ class TaskBoard:
         with self._lock:
             data = {"updated": now, "tasks": list(self._tasks)}
         try:
-            os.makedirs(DATA_DIR, exist_ok=True)
+            os.makedirs(PUBLIC_DIR, exist_ok=True)
             tmp = TASKS_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)

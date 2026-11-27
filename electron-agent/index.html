@@ -254,6 +254,17 @@
           <div class="stat"><div class="k">백그라운드 서비스</div><div class="v" id="stSvc"><span class="dot"></span>확인 중</div></div>
           <div class="stat"><div class="k">Machine ID</div><div class="v mono" id="stMid" style="font-size:11.5px; font-weight:400;">-</div></div>
         </div>
+        <div class="status-grid" style="margin-top:10px">
+          <div class="stat"><div class="k">통신 보호</div><div class="v" id="stTls"><span class="dot"></span>확인 중</div></div>
+          <div class="stat"><div class="k">정책·명령 서명</div><div class="v" id="stSig"><span class="dot"></span>확인 중</div></div>
+          <div class="stat"><div class="k">토큰 지문 (콘솔 대조용)</div><div class="v mono" id="stFp" style="font-size:11.5px; font-weight:400;">-</div></div>
+        </div>
+        <div id="secMsg" class="msg"></div>
+      </div>
+      <div class="card" id="limitedCard" style="display:none; border-color:#f59e0b55">
+        <div class="card-title">표준 사용자 권한으로 실행 중</div>
+        <div class="msg" style="color:#fbbf24">작업 현황과 정책 상태는 볼 수 있지만, 서버 주소 변경·서비스 재시작·설치 센터는 관리자 권한이 필요합니다.</div>
+        <div class="actions"><button class="btn" onclick="relaunchAdmin()">관리자 권한으로 다시 열기</button></div>
       </div>
       <div class="card">
         <div class="card-title">관제 서버 주소</div>
@@ -269,7 +280,8 @@
         <div class="actions">
           <button class="btn alt" onclick="restartService()">백그라운드 서비스 재시작</button>
           <button class="btn alt" onclick="openLog()">연결 진단 로그 열기</button>
-          <button class="btn alt" onclick="copyToken()">인증 토큰 복사 (콘솔 승인 대조용)</button>
+          <button class="btn alt" onclick="copyToken()">토큰 지문 복사 (콘솔 승인 대조용)</button>
+          <button class="btn alt" onclick="repinServer()" title="서버를 다시 설치해 서명 키·인증서가 바뀐 경우에만">서버 키 다시 고정</button>
         </div>
         <div id="toolMsg" class="msg"></div>
       </div>
@@ -282,7 +294,7 @@
   const ACTIVE = ['queued', 'sent', 'downloading', 'installing'];
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmtSize = (n) => n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.ceil(n / 1024) + ' KB';
-  let rawToken = '';
+  let tokenFp = '';
   let view = 'home';
 
   // ---------------- 화면 전환 (메인 / 프로그램 설치 / 서버 연결 관리) ----------------
@@ -367,7 +379,15 @@
     badge.className = 'pb ' + (p ? s.storageMode : 'unknown');
     badge.textContent = p ? p[0] : '확인 중';
     document.getElementById('policyDesc').textContent = p ? p[1] : '서버에 연결되면 회사 보안 정책이 표시됩니다.';
-    rawToken = s.identity.agent_token || '';
+    tokenFp = s.identity.token_fp || '';
+    document.getElementById('stFp').textContent = tokenFp || '-';
+    document.getElementById('limitedCard').style.display = s.limited ? '' : 'none';
+    const sec = s.secure || {};
+    setDot('stTls', sec.scheme === 'https', sec.scheme === 'https' ? 'HTTPS · 인증서 고정됨' : sec.scheme === 'http' ? 'HTTP (암호화 안 됨)' : '확인 중');
+    setDot('stSig', sec.control_ok !== false, sec.control_ok === false ? '검증 실패 — 적용 거부' : sec.control_ok ? '서명 확인됨' : '확인 중');
+    const secErr = sec.control_error || sec.server_error || '';
+    document.getElementById('secMsg').style.color = '#fb7185';
+    document.getElementById('secMsg').textContent = secErr ? `최근 오류: ${secErr}` : '';
     // 입력 중인 칸은 덮어쓰지 않음
     if (document.activeElement !== document.getElementById('serverIp')) document.getElementById('serverIp').value = s.config.server_ip || '127.0.0.1';
     if (document.activeElement !== document.getElementById('serverPort')) document.getElementById('serverPort').value = s.config.server_port || 1557;
@@ -392,11 +412,18 @@
   async function openLog() {
     if (!(await api.openLog())) say('toolMsg', false, '아직 기록된 로그가 없습니다.');
   }
-  function copyToken() {
-    if (!rawToken) return say('toolMsg', false, '아직 발급된 토큰이 없습니다 (서비스 시작 시 자동 생성).');
-    navigator.clipboard.writeText(rawToken);
-    say('toolMsg', true, '인증 토큰을 복사했습니다. 콘솔의 승인 대기 PC 토큰과 비교하세요.');
+  async function copyToken() {
+    // 토큰 원문은 화면·클립보드에 내보내지 않고 지문(SHA-256 앞 12자리)만 사용
+    const fp = await api.copyFingerprint();
+    if (!fp) return say('toolMsg', false, '토큰을 읽을 수 없습니다 (서비스 시작 전이거나 표준 사용자 권한).');
+    say('toolMsg', true, `토큰 지문을 복사했습니다: ${fp} — 콘솔 승인 대기 PC의 '토큰 지문'과 같은지 확인하세요.`);
   }
+  async function repinServer() {
+    const r = await api.repinServer();
+    say('toolMsg', r.ok, r.message);
+    setTimeout(loadState, 1500);
+  }
+  function relaunchAdmin() { api.relaunchAdmin(); }
 
   // ---------------- 프로그램 설치 ----------------
   let items = [];

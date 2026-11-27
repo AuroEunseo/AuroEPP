@@ -92,12 +92,15 @@ try {
 } catch {}
 $rows = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
   $a = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue
+  $ips = @(Get-NetIPAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+           ForEach-Object { [string]$_.IPAddress })
   [pscustomobject]@{
     interface    = [string]$_.InterfaceAlias
     profile      = [string]$_.Name
     connectivity = [string]$_.IPv4Connectivity
     media        = [string]$a.PhysicalMediaType
     ssid         = $ssid
+    ipv4         = ($ips -join ',')
   }
 })
 ConvertTo-Json -InputObject $rows -Compress
@@ -148,6 +151,7 @@ def _network_state() -> list[dict]:
             "ssid": (str(r.get("ssid") or "") or str(r.get("profile") or ""))[:128] if wireless else "",
             "profile": str(r.get("profile") or "")[:128],
             "connectivity": str(r.get("connectivity") or "")[:32],
+            "ipv4": str(r.get("ipv4") or "")[:128],
         })
     return sorted(out, key=lambda x: (x["interface"], x["profile"]))
 
@@ -197,12 +201,20 @@ def _event(category: str, event: str, details: dict, now: float) -> dict:
 def diff_states(previous: dict, current: dict, now: float) -> list[dict]:
     """직전 스냅샷과 현재 상태를 비교해 연결/해제 이벤트 목록을 만든다"""
     events = []
-    old_net = {json.dumps(x, sort_keys=True): x for x in previous.get("network", [])}
-    new_net = {json.dumps(x, sort_keys=True): x for x in current.get("network", [])}
+
+    def net_key(x: dict) -> str:  # IP 를 뺀 연결 정체성 (같은 연결에서 IP 만 바뀌면 'ip_changed')
+        return json.dumps({k: v for k, v in x.items() if k != "ipv4"}, sort_keys=True)
+
+    old_net = {net_key(x): x for x in previous.get("network", [])}
+    new_net = {net_key(x): x for x in current.get("network", [])}
     for key in sorted(old_net.keys() - new_net.keys()):
         events.append(_event("network", "disconnected", old_net[key], now))
     for key in sorted(new_net.keys() - old_net.keys()):
         events.append(_event("network", "connected", new_net[key], now))
+    for key in sorted(old_net.keys() & new_net.keys()):
+        if old_net[key].get("ipv4", "") != new_net[key].get("ipv4", "") and "ipv4" in old_net[key]:
+            events.append(_event("network", "ip_changed", dict(new_net[key], previous_ipv4=old_net[key].get("ipv4", "")),
+                                 now))
     old_dev = {x.get("device_id"): x for x in previous.get("usb", []) if x.get("device_id")}
     new_dev = {x.get("device_id"): x for x in current.get("usb", []) if x.get("device_id")}
     for key in sorted(old_dev.keys() - new_dev.keys()):

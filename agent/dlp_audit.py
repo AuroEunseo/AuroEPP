@@ -204,25 +204,95 @@ def _query(xpath: str, reverse: bool = False, limit: int = MAX_EVENTS_PER_POLL) 
     return out
 
 
-def collect_file_events(devices: list[dict]) -> list[dict]:
-    """마지막으로 읽은 위치 이후의 파일 반출 이벤트를 읽어 묶음으로 돌려준다"""
+SECURITY_LOG_DEFAULT_MB = 128  # 콘솔 설정(security_log_mb)이 오기 전 기본값
+
+
+def _security_log_size() -> int:
+    r = subprocess.run(["wevtutil", "gl", "Security"], capture_output=True, text=True, timeout=15, creationflags=NOWIN)
+    m = re.search(r"maxSize:\s*(\d+)", r.stdout or "")
+    return int(m.group(1)) if m else 0
+
+
+def ensure_security_log_size(min_mb: int) -> tuple[bool | None, str]:
+    """보안 로그 최대 크기를 min_mb 이상으로 맞춘다 (작을 때만 늘리고 줄이지는 않음).
+
+    반환: (None, '') 변경 없음 / (True, 메시지) 늘림 / (False, 메시지) 실패(그룹 정책 고정 등)
+    min_mb = 0 이면 관리하지 않음.
+    """
+    if not IS_WIN or not min_mb:
+        return None, ""
+    want = int(min_mb) * 1024 * 1024
+    try:
+        cur = _security_log_size()
+        if cur and cur >= want:
+            return None, ""
+        r = subprocess.run(["wevtutil", "sl", "Security", f"/ms:{want}"], capture_output=True, text=True, timeout=15,
+                           creationflags=NOWIN)
+        after = _security_log_size()
+        if r.returncode == 0 and after >= want:
+            log.info("보안 로그 최대 크기 %dMB → %dMB", cur // 1048576, after // 1048576)
+            return True, f"Windows 보안 로그 최대 크기를 {cur // 1048576}MB → {after // 1048576}MB 로 늘렸습니다."
+        hint = (" 그룹 정책(이벤트 로그 › 보안 › 최대 로그 크기)이 값을 고정하고 있는지 확인하세요."
+                if after and after == cur else "")
+        return False, (f"Windows 보안 로그 최대 크기를 {min_mb}MB 로 바꾸지 못했습니다 (현재 {after // 1048576}MB). "
+                       f"{(r.stderr or r.stdout).strip()[:120]}{hint}")
+    except Exception as e:  # noqa: BLE001
+        return False, f"보안 로그 크기 설정 실패: {e}"
+
+
+def check_security_log() -> str:
+    """(이전 버전 호환) 기본 크기로 맞추고, 실패했을 때만 경고 문구를 돌려준다"""
+    ok, msg = ensure_security_log_size(SECURITY_LOG_DEFAULT_MB)
+    return msg if ok is False else ""
+
+
+def commit_bookmark(rid: int) -> None:
+    """수집한 기록을 대기열(디스크)에 저장한 뒤 호출 → 다음 수집 위치 확정"""
+    try:
+        _save_bookmark(rid)
+    except OSError as e:
+        log.warning("파일 반출 기록 위치 저장 실패: %s", e)
+
+
+def collect_file_batch(devices: list[dict]) -> dict:
+    """마지막으로 읽은 위치 이후의 파일 반출 이벤트.
+
+    반환: {"events": [...], "bookmark": 다음 위치(대기열 저장 후 commit_bookmark 로 확정) | None, "warnings": [...]}
+    """
+    out = {"events": [], "bookmark": None, "warnings": []}
     if not IS_WIN:
-        return []
+        return out
     try:
         last = _load_bookmark()
         newest = _query("*", reverse=True, limit=1)
         newest_id = parse_event_xml(newest[0])["record_id"] if newest else 0
-        if last is None or newest_id < last:
-            # 처음 실행 또는 보안 로그가 지워져 번호가 다시 시작된 경우: 지금부터 기록
-            _save_bookmark(newest_id)
-            return []
+        if last is None:
+            out["bookmark"] = newest_id  # 처음 실행: 지금부터 기록
+            return out
+        if newest_id < last:
+            out["bookmark"] = newest_id
+            out["warnings"].append("Windows 보안 로그가 지워져 그 사이의 파일 반출 기록을 확인할 수 없습니다 (로그 삭제 감지).")
+            return out
+        oldest = _query("*", reverse=False, limit=1)
+        oldest_id = parse_event_xml(oldest[0])["record_id"] if oldest else 0
+        if oldest_id > last + 1:
+            out["warnings"].append(
+                f"보안 로그가 덮어쓰여 기록 {oldest_id - last - 1}건을 읽기 전에 잃었습니다. "
+                "콘솔 설정 › 보안 상태의 'Windows 보안 로그 최대 크기'를 늘리세요.")
         xml_rows = _query(f"*[System[EventID=4663 and Task={TASK_REMOVABLE_STORAGE} and EventRecordID>{last}]]")
-        if not xml_rows:
-            return []
         raw = [e for e in (parse_event_xml(x) for x in xml_rows) if e]
-        if raw:
-            _save_bookmark(max(e["record_id"] for e in raw))
-        return group_events(raw, _volume_map(), devices)
+        # 반출 이벤트가 없어도 위치는 최신으로 (다음 조회 범위를 줄임). 한 번에 다 못 읽었으면 읽은 곳까지만
+        out["bookmark"] = max(e["record_id"] for e in raw) if len(raw) >= MAX_EVENTS_PER_POLL else max(
+            [newest_id] + [e["record_id"] for e in raw])
+        out["events"] = group_events(raw, _volume_map(), devices)
     except Exception as e:  # noqa: BLE001
         log.warning("파일 반출 기록 수집 실패: %s", e)
-        return []
+    return out
+
+
+def collect_file_events(devices: list[dict]) -> list[dict]:
+    """(이전 버전 호환) 수집과 동시에 위치를 확정"""
+    b = collect_file_batch(devices)
+    if b["bookmark"] is not None:
+        commit_bookmark(b["bookmark"])
+    return b["events"]

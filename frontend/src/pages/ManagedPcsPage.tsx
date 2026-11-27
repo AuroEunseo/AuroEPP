@@ -11,7 +11,7 @@ type SortField = 'hostname' | 'os_name' | 'last_seen' | 'ring' | 'pend';
 
 /** 2-1. 관리중 PC (검색·정렬·선택, 원격 명령, 업데이트 다시 검색, 배포 그룹 변경) */
 export const ManagedPcsPage: React.FC = () => {
-  const { state, fetchState, showToast, navigate, openAgent: setActiveAgent } = useConsole();
+  const { state, fetchState, showToast, navigate, openAgent: setActiveAgent, role } = useConsole();
   const agents = state.agents;
   const pending = state.pending_agents || [];
   const isOnline = (a: Agent) => isAgentOnline(a, state.now);
@@ -171,10 +171,12 @@ export const ManagedPcsPage: React.FC = () => {
           <button onClick={() => sendBatchCmd('install_all')} className="btn btn-emerald">
             <Download size={13} /> 차단 외 일괄 설치
           </button>
-          <button onClick={() => sendBatchCmd('reboot')} className="btn btn-amber">
+          <button onClick={() => sendBatchCmd('reboot')} className="btn btn-amber" disabled={role !== 'admin'}
+            title={role === 'admin' ? '' : '관리자 전용'}>
             <RotateCcw size={13} /> 선택 재부팅 (30초)
           </button>
-          <button onClick={() => sendBatchCmd('shutdown')} className="btn btn-amber">
+          <button onClick={() => sendBatchCmd('shutdown')} className="btn btn-amber" disabled={role !== 'admin'}
+            title={role === 'admin' ? '' : '관리자 전용'}>
             <Power size={13} /> 선택 전원 종료 (30초)
           </button>
         </div>

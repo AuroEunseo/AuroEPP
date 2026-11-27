@@ -10,7 +10,7 @@ const CAT_TONE: Record<string, string> = { file_transfer: 'badge-warn', removabl
 
 /** 로그 관리 › 필터 로그: 종류·기간·키워드로 여러 기록을 한 표에서 검색 */
 export const FilteredLogsPage: React.FC = () => {
-  const { state, lastRefreshed } = useConsole();
+  const { role, state, lastRefreshed } = useConsole();
   const [endpoints, setEndpoints] = useState<EndpointRow[]>([]);
   const [updates, setUpdates] = useState<UpdateRow[]>([]);
   const [category, setCategory] = useState('all');
@@ -71,7 +71,9 @@ export const FilteredLogsPage: React.FC = () => {
           <p className="page-desc">종류 · PC · 기간 · 키워드로 콘솔·장치·업데이트 기록을 한 번에 찾아봅니다.</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button onClick={exportCsv} disabled={!filtered.length} className="btn btn-ghost"><Download size={13} /> CSV 내보내기</button>
+          {role === 'admin' && (
+            <button onClick={exportCsv} disabled={!filtered.length} className="btn btn-ghost"><Download size={13} /> CSV 내보내기</button>
+          )}
           <button onClick={load} disabled={busy} className="btn btn-ghost"><RefreshCw size={13} /> 새로고침</button>
         </div>
       </div>

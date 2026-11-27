@@ -23,9 +23,11 @@ export function clearSession() {
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  data: any;
+  constructor(status: number, message: string, data?: any) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -58,7 +60,10 @@ export async function apiFetch<T = any>(
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: '요청 처리 실패' }));
-    throw new ApiError(res.status, err.detail || '요청 처리 실패');
+    // detail 이 객체인 경우(예: 위험 정책 확인 요청) 메시지와 함께 원본을 넘긴다
+    const d = err.detail;
+    const msg = typeof d === 'string' ? d : d?.message || '요청 처리 실패';
+    throw new ApiError(res.status, msg, typeof d === 'object' ? d : undefined);
   }
   return res.json();
 }

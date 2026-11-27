@@ -16,6 +16,8 @@
   nsExec::ExecToLog 'sc config AuroraUpdateAgent start= auto'
   nsExec::ExecToLog 'sc failure AuroraUpdateAgent reset= 86400 actions= restart/5000/restart/10000/restart/30000'
   nsExec::ExecToLog 'sc failureflag AuroraUpdateAgent 1'
+  DetailPrint "Windows 보안 로그 최대 크기 확인 중 (128MB 미만이면 128MB 로 늘림 · 파일 반출 기록 보존)..."
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$l = Get-WinEvent -ListLog Security; if ($$l.MaximumSizeInBytes -lt 134217728) { wevtutil sl Security /ms:134217728 }"'
   nsExec::ExecToLog '"$INSTDIR\resources\AuroraAgentEngine\AuroraAgentEngine.exe" start'
 
   DetailPrint "이전 버전의 자동 실행 레지스트리 정리 중..."

@@ -7,12 +7,21 @@
 {
   "host": "0.0.0.0",             // 허용값: "0.0.0.0"(전체 네트워크) | "127.0.0.1"(서버 PC 내부 전용)
   "port": 1557,
-  "admin_allowed_ips": []        // 관리자 콘솔 접근 허용 IP/대역(CIDR). 비어 있으면 제한 없음
+  "admin_allowed_ips": [],       // 관리자 콘솔 접근 허용 IP/대역(CIDR). 비어 있으면 제한 없음
+  "tls": false,                  // true: HTTPS 로만 서비스 (자체 서명 인증서 자동 생성, 에이전트 1.2.0 이상은 인증서 고정)
+  "cors_origins": [],            // 다른 출처에서 콘솔 API 호출을 허용할 주소 (기본: 없음 = 같은 출처만)
+  "enrollment_key": "",          // 비어 있지 않으면 에이전트 등록 시 이 키가 일치해야 등록 요청을 받음
+  "max_pending": 200,            // 승인 대기 PC 최대 수 (초과 등록 요청은 거부)
+  "register_per_min": 20,        // IP 1개가 1분에 보낼 수 있는 신규 등록 요청 수
+  "require_signed_packages": false,  // true: 코드 서명(Authenticode)이 유효한 설치 파일만 등록
+  "default_usb_mode": "allow",   // 새로 승인한 PC의 저장장치 정책 (allow | readonly | block)
+  "security_log_mb": 128         // PC의 Windows 보안 로그 최대 크기(MB). 작을 때만 늘림, 0 = 관리 안 함
 }
 """
 import ipaddress
 import json
 import os
+import re
 
 from .database import BASE_DIR
 
@@ -20,7 +29,13 @@ CONFIG_FILE = os.path.join(BASE_DIR, "server_config.json")
 
 DEFAULT_PORT = 1557
 ALLOWED_HOSTS = ("0.0.0.0", "127.0.0.1")
-DEFAULTS = {"host": "0.0.0.0", "port": DEFAULT_PORT, "admin_allowed_ips": []}
+DEFAULTS = {
+    "host": "0.0.0.0", "port": DEFAULT_PORT, "admin_allowed_ips": [], "tls": False, "cors_origins": [],
+    "enrollment_key": "", "max_pending": 200, "register_per_min": 20, "require_signed_packages": False,
+    "default_usb_mode": "allow", "security_log_mb": 128,
+}
+SECURITY_LOG_CHOICES = (0, 128, 256, 512, 1024, 2048, 4096)
+USB_MODE_VALUES = ("allow", "readonly", "block")
 
 # ---- 운영 상수 ----
 ONLINE_WINDOW_SEC = 60          # 마지막 체크인 후 이 시간 이내면 온라인으로 판단
@@ -36,6 +51,9 @@ REGISTRY_CHANGE_KEEP = 200      # PC별 레지스트리 변경 이력 최대 보
 PACKAGE_MAX_BYTES = 4 * 1024**3  # 업로드 가능한 설치 파일 최대 크기 (4GB)
 DEPLOY_KEEP_DAYS = 30           # 프로그램 배포 기록 보관 기간
 SESSION_HOURS = 12              # 콘솔 로그인 세션 유효 시간(마지막 사용 기준)
+SESSION_MAX_HOURS = 24          # 로그인 후 사용 여부와 관계없이 세션이 끝나는 최대 시간
+LOGIN_ACCOUNT_MAX_FAILS = 20    # IP와 관계없이 한 계정에 대한 실패가 이 횟수를 넘으면 계정 단위 잠금
+LOGIN_ACCOUNT_LOCK_SEC = 900
 
 
 def _validate(cfg: dict) -> dict:
@@ -54,6 +72,25 @@ def _validate(cfg: dict) -> dict:
         except ValueError:
             pass
     out["admin_allowed_ips"] = nets
+    out["tls"] = cfg.get("tls") is True
+    out["cors_origins"] = [str(o).strip().rstrip("/") for o in (cfg.get("cors_origins") or [])
+                           if re.match(r"^https?://[^\s/]+$", str(o).strip().rstrip("/"))][:20]
+    key = str(cfg.get("enrollment_key") or "").strip()
+    out["enrollment_key"] = key if 0 < len(key) <= 128 else ""
+    for name, lo, hi in (("max_pending", 10, 5000), ("register_per_min", 1, 600)):
+        try:
+            v = int(cfg.get(name, DEFAULTS[name]))
+            out[name] = v if lo <= v <= hi else DEFAULTS[name]
+        except (TypeError, ValueError):
+            out[name] = DEFAULTS[name]
+    out["require_signed_packages"] = cfg.get("require_signed_packages") is True
+    mode = str(cfg.get("default_usb_mode") or "allow")
+    out["default_usb_mode"] = mode if mode in USB_MODE_VALUES else "allow"
+    try:
+        mb = int(cfg.get("security_log_mb", 128))
+    except (TypeError, ValueError):
+        mb = 128
+    out["security_log_mb"] = mb if mb in SECURITY_LOG_CHOICES else 128
     return out
 
 
@@ -78,6 +115,27 @@ def load_server_config() -> dict:
 
 
 SERVER_CONFIG = load_server_config()
+
+
+def save_server_config(changes: dict) -> dict:
+    """콘솔 설정 화면에서 바꾼 값을 저장 (검증 후 파일에 기록). tls·host·port 는 서버 재시작 후 적용"""
+    cur = {}
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            cur = json.load(f)
+    except (OSError, ValueError):
+        cur = dict(SERVER_CONFIG)
+    cur.update(changes)
+    valid = _validate(cur)
+    os.makedirs(BASE_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(valid, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, CONFIG_FILE)
+    for k in ("admin_allowed_ips", "cors_origins", "enrollment_key", "max_pending", "register_per_min",
+              "require_signed_packages", "default_usb_mode", "security_log_mb"):
+        SERVER_CONFIG[k] = valid[k]  # 즉시 적용되는 값
+    return valid
 
 
 def is_admin_ip_allowed(ip: str) -> bool:

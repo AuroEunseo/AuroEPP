@@ -1,7 +1,9 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, dialog, ipcMain, shell } = require('electron');
 const { spawn, exec, execFile, execSync } = require('child_process');
 const path = require('path');
 const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
 const fs = require('fs');
 
 let serverProcess = null;
@@ -24,6 +26,30 @@ function readServerPort() {
   return DEFAULT_PORT;
 }
 const PORT = readServerPort();
+// 서버가 HTTPS(server_config.json "tls": true)면 같은 PC의 서버 인증서 파일과 지문이 같을 때만 신뢰
+const TLS_ON = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(SERVER_CONFIG_FILE, 'utf8')).tls === true;
+  } catch (e) {
+    return false;
+  }
+})();
+const SCHEME = TLS_ON ? 'https' : 'http';
+const BASE_URL = `${SCHEME}://127.0.0.1:${PORT}`;
+const TLS_CERT_FILE = path.join(SERVER_DATA_DIR, 'server_tls.crt');
+
+function serverCertFingerprint256() {
+  // Electron certificate-error 의 fingerprint 형식(sha256/base64)과 맞춘다
+  try {
+    const pem = fs.readFileSync(TLS_CERT_FILE, 'utf8');
+    const der = Buffer.from(pem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, ''), 'base64');
+    return 'sha256/' + crypto.createHash('sha256').update(der).digest('base64');
+  } catch (e) {
+    return '';
+  }
+}
+// 날짜 입력 등 브라우저 기본 표기를 한국어로
+app.commandLine.appendSwitch('lang', 'ko-KR');
 // 로그인 자동 시작(--minimized) 시에는 창을 띄우지 않고 트레이로 시작
 const START_MINIMIZED = process.argv.includes('--minimized') || process.argv.includes('--hidden');
 
@@ -83,8 +109,11 @@ function startBackendServer() {
 function waitForServer(url, retries = 35) {
   return new Promise((resolve, reject) => {
     const check = (left) => {
-      http
-        .get(url, () => resolve())
+      (TLS_ON ? https : http)
+        .get(url, TLS_ON ? { rejectUnauthorized: false } : {}, (res) => {
+          res.resume();
+          resolve();
+        })
         .on('error', () => {
           if (left <= 0) return reject(new Error('서버 응답 시간 초과'));
           setTimeout(() => check(left - 1), 300);
@@ -193,6 +222,15 @@ async function createWindow() {
     },
   });
 
+  // 콘솔 창은 관제 서버 화면만 표시 (다른 주소 이동·새 창 차단, 외부 링크는 기본 브라우저)
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url) && !url.startsWith(BASE_URL)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (e, url) => {
+    if (!url.startsWith(BASE_URL)) e.preventDefault();
+  });
+
   mainWindow.on('close', (e) => {
     if (!isQuitting) {
       e.preventDefault();
@@ -207,11 +245,11 @@ async function createWindow() {
   });
 
   try {
-    await waitForServer(`http://127.0.0.1:${PORT}/api/health`);
+    await waitForServer(`${BASE_URL}/api/health`);
     // 새 버전 설치 후에도 이전 화면이 캐시에서 열리는 문제 방지 (화면 파일은 로컬 서버라 다시 받아도 빠름)
     await mainWindow.webContents.session.clearCache().catch(() => {});
     // 로그인은 아이디/비밀번호로 진행 (관리자 토큰 자동 주입 제거)
-    await mainWindow.loadURL(`http://127.0.0.1:${PORT}`);
+    await mainWindow.loadURL(BASE_URL);
   } catch (e) {
     dialog.showErrorBox('연결 실패', e.message);
   }
@@ -264,6 +302,17 @@ if (!gotLock) {
       }
     } catch (e) {}
   }
+
+  // 자체 서명 인증서: 서버 데이터 폴더의 인증서와 지문이 같고 주소가 이 PC(127.0.0.1)일 때만 허용
+  app.on('certificate-error', (event, _wc, url, _error, certificate, callback) => {
+    const expected = serverCertFingerprint256();
+    if (TLS_ON && url.startsWith(BASE_URL) && expected && certificate.fingerprint === expected) {
+      event.preventDefault();
+      callback(true);
+    } else {
+      callback(false);
+    }
+  });
 
   app.whenReady().then(() => {
     createTray();

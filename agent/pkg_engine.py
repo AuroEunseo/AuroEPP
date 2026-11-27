@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from agent_log import get_logger
 from config import DATA_DIR
+import transport
 
 IS_WIN = sys.platform == "win32"
 NOWIN = 0x08000000 if IS_WIN else 0
@@ -62,6 +63,9 @@ class PackageError(Exception):
 # ==========================================================
 # 서버 서명 공개키 고정 + 명령 검증
 # ==========================================================
+_PIN_WARNED: list = []
+
+
 def pin_pubkey(b64: str) -> None:
     """최초 1회만 저장. 이후 다른 키가 오면 무시하고 경고만 남긴다 (서버 사칭 방지)"""
     if not b64:
@@ -69,9 +73,10 @@ def pin_pubkey(b64: str) -> None:
     try:
         if os.path.exists(PUBKEY_FILE):
             with open(PUBKEY_FILE, "r", encoding="ascii") as f:
-                if f.read().strip() != b64.strip():
-                    log.warning("서버 서명 키가 저장된 키와 다릅니다 → 무시 (서버를 새로 설치했다면 이 PC의 %s 삭제 필요)",
-                                PUBKEY_FILE)
+                if f.read().strip() != b64.strip() and not _PIN_WARNED:
+                    _PIN_WARNED.append(1)  # 같은 경고를 체크인마다 반복하지 않음
+                    log.warning("서버 서명 키가 저장된 키와 다릅니다 → 무시 (서버를 새로 설치했다면 에이전트 앱 "
+                                "[서버 연결 관리 › 서버 키 다시 고정] 실행 필요: %s)", PUBKEY_FILE)
             return
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(PUBKEY_FILE, "w", encoding="ascii") as f:
@@ -97,6 +102,64 @@ def verify_command(payload: dict, machine_id: str) -> dict:
         raise PackageError("지원하지 않는 명령 형식")
     if body.get("machine_id") != machine_id:
         raise PackageError("다른 PC 대상 명령이라 실행하지 않음")
+    return body
+
+
+CONTROL_STATE_FILE = os.path.join(DATA_DIR, "control_state.json")
+CONTROL_CLOCK_SLACK = 120  # 서버 시계가 조금 뒤로 조정돼도 정상 응답을 거부하지 않도록 허용하는 범위(초)
+
+
+def load_control_state() -> dict:
+    try:
+        with open(CONTROL_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_control_state(**kv) -> dict:
+    data = load_control_state()
+    data.update(kv)
+    tmp = CONTROL_STATE_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, CONTROL_STATE_FILE)
+    except OSError as e:
+        log.warning("제어 상태 저장 실패: %s", e)
+    return data
+
+
+def verify_control(res: dict, machine_id: str) -> dict | None:
+    """체크인 응답의 서명된 제어 묶음(정책·규칙·저장장치·명령) 검증.
+
+    반환: 검증된 제어 내용 / None(서명 기능이 없는 이전 서버 → 기존 필드 사용)
+    서명이 한 번이라도 확인된 뒤에는 서명 없는 응답도 거부한다 (서명 제거 공격 방지).
+    """
+    ctl = res.get("control")
+    state = load_control_state()
+    if not ctl:
+        if state.get("signed_seen"):
+            raise PackageError("서명이 없는 서버 응답이라 정책·명령을 적용하지 않음 (서명 제거 의심)")
+        return None
+    if not os.path.exists(PUBKEY_FILE):
+        raise PackageError("서버 서명 공개키가 없어 정책·명령을 검증할 수 없음")
+    try:
+        with open(PUBKEY_FILE, "r", encoding="ascii") as f:
+            pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(f.read().strip()))
+        blob = base64.b64decode(ctl["signed"])
+        pub.verify(base64.b64decode(ctl["sig"]), blob)
+        body = json.loads(blob.decode("utf-8"))
+    except (InvalidSignature, KeyError, ValueError, TypeError) as e:
+        raise PackageError(f"정책·명령 서명 검증 실패 — 위조되었거나 다른 서버의 응답이라 적용하지 않음 ({type(e).__name__})")
+    if body.get("v") != 1 or body.get("mid") != machine_id:
+        raise PackageError("다른 PC 대상의 정책·명령이라 적용하지 않음")
+    iat = float(body.get("iat") or 0)
+    last = float(state.get("iat") or 0)
+    if iat < last - CONTROL_CLOCK_SLACK:
+        raise PackageError("이전에 받은 응답이 다시 들어와 적용하지 않음 (재전송 의심)")
+    save_control_state(signed_seen=True, iat=max(iat, last), clock_offset=iat - time.time())
     return body
 
 
@@ -240,7 +303,7 @@ def download(server_url: str, ident: dict, body: dict, on_progress) -> str:
             h = hashlib.sha256()
             got, last_pct = 0, -1
             tmp = path + ".part"
-            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as f:
+            with transport.urlopen(req, timeout=60) as resp, open(tmp, "wb") as f:
                 while True:
                     chunk = resp.read(1024 * 256)
                     if not chunk:
@@ -292,34 +355,65 @@ def _run(cmdline: str, timeout_min: int) -> int:
         )
 
 
-def _result(code: int, action: str) -> str:
+def _result(code: int, action: str, kind: str = "msi", log_path: str = "") -> str:
     if code in SUCCESS_CODES:
         return SUCCESS_CODES[code]
     if action == "uninstall" and code == 1605:
         return "이미 설치되어 있지 않음"
-    raise PackageError(MSI_ERRORS.get(code, f"종료 코드 {code}"), exit_code=code)
+    if kind == "msi" or code in MSI_ERRORS:
+        msg = MSI_ERRORS.get(code, f"종료 코드 {code}")
+    else:
+        # EXE 종료 코드는 제조사마다 의미가 달라 임의로 해석하지 않는다 (예: 코드 4)
+        msg = (f"종료 코드 {code} (0x{code & 0xFFFFFFFF:08X}) — 설치 프로그램 고유 코드입니다. "
+               "제조사 문서와 설치 로그로 원인을 확인하세요")
+    tail = log_tail(log_path)
+    if tail:
+        msg += f" | 설치 로그: {tail}"
+    raise PackageError(msg[:900], exit_code=code)
+
+
+def log_tail(path: str, max_chars: int = 600) -> str:
+    """설치 로그 끝부분 (MSI 로그는 'Return value 3' 주변 오류 줄을 우선)"""
+    if not path or not os.path.exists(path):
+        return ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - 256 * 1024))
+            raw = f.read()
+        text = raw.decode("utf-16-le", errors="ignore") if raw[:200].count(b"\x00") > 50 else raw.decode(
+            "utf-8", errors="ignore")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        err = [ln for ln in lines if re.search(r"Return value 3|error \d{4}|오류|failed|fatal", ln, re.I)]
+        pick = (err[-3:] if err else lines[-3:])
+        return " / ".join(pick)[-max_chars:]
+    except OSError:
+        return ""
 
 
 def install(path: str, body: dict) -> tuple[int, str]:
     os.makedirs(LOG_DIR, exist_ok=True)
     args = (body.get("install_args") or "").strip()
+    # 설치 옵션의 {LOG} 는 이 PC의 설치 로그 경로로 바뀐다 (예: Kaspersky "/s /pLOG={LOG}", InstallShield "/l*v {LOG}")
+    exe_log = os.path.join(LOG_DIR, f"install_{body['deployment_id']}.log")
+    args = args.replace("{LOG}", exe_log)
     if body["kind"] == "msi":
-        msi_log = os.path.join(LOG_DIR, f"msi_{body['deployment_id']}.log")
-        cmd = f'msiexec.exe /i "{path}" /qn /norestart /l*v "{msi_log}" {args}'.strip()
+        log_path = os.path.join(LOG_DIR, f"msi_{body['deployment_id']}.log")
+        cmd = f'msiexec.exe /i "{path}" /qn /norestart /l*v "{log_path}" {args}'.strip()
     else:
+        log_path = exe_log
         cmd = f'"{path}" {args}'.strip()
     # 실행 직전에 한 번 더 확인 (다운로드·캐시 확인 이후 파일이 바뀌지 않았는지)
     if not os.path.exists(path) or _sha256(path) != body["sha256"]:
         raise PackageError("실행 직전 설치 파일 확인 실패 (SHA-256 불일치) — 실행하지 않음")
     code = _run(cmd, int(body.get("timeout_min") or 30))
-    return code, _result(code, "install")
+    return code, _result(code, "install", body["kind"], log_path)
 
 
 def uninstall(body: dict) -> tuple[int, str]:
     timeout = int(body.get("timeout_min") or 30)
     if (body.get("uninstall_cmd") or "").strip():
         code = _run(body["uninstall_cmd"].strip(), timeout)
-        return code, _result(code, "uninstall")
+        return code, _result(code, "uninstall", "exe")
     entry = find_installed(body.get("detect_name") or body.get("name"), include_system_profile=True)
     if not entry:
         return 0, "설치되어 있지 않음 (삭제할 항목 없음)"

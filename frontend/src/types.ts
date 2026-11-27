@@ -45,6 +45,8 @@ export interface Agent {
   /** 저장장치 정책 (allow · readonly · block) 과 에이전트가 적용을 확인한 정책 */
   usb_mode?: 'allow' | 'readonly' | 'block';
   usb_mode_applied?: 'allow' | 'readonly' | 'block' | null;
+  /** 마지막 정책 적용 실패 사유 */
+  usb_apply_msg?: string;
   /** 임시 허용 종료 시각 (없으면 null) */
   usb_temp_until?: number | null;
   /** 메인보드 시리얼 ('미기록' = 제조사가 기록하지 않음) */
@@ -206,6 +208,10 @@ export type MenuKey =
 
 /** 사내 공용 프로그램 (배포용 설치 파일) */
 export interface SoftwarePackage {
+  sig_status?: string;
+  sig_label?: string;
+  sig_signer?: string;
+  av_status?: string;
   id: number;
   name: string;
   version: string;

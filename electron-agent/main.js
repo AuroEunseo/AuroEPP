@@ -1,15 +1,22 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog, shell, clipboard } = require('electron');
 const { exec, execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
 const os = require('os');
+const crypto = require('crypto');
 
 const DATA_DIR = path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'AURORA');
 const IDENTITY_FILE = path.join(DATA_DIR, 'identity.json');
 // 관제 서버 주소의 단일 설정 지점 (서비스·워커·트레이 모두 이 파일만 사용)
 const CONFIG_FILE = path.join(DATA_DIR, 'agent_config.json');
+// 서비스가 기록하는 표시용 상태 (일반 사용자도 읽을 수 있는 공개 폴더, 비밀값 없음)
+const PUBLIC_DIR = path.join(DATA_DIR, 'public');
+// HTTPS 인증서 고정값 (서비스가 처음 연결할 때 저장) · 정책 서명 공개키 · 서명 검증 상태
+const TLS_PIN_FILE = path.join(DATA_DIR, 'server_tls.json');
+const PUBKEY_FILE = path.join(DATA_DIR, 'server_signing.pub');
+const CONTROL_STATE_FILE = path.join(DATA_DIR, 'control_state.json');
 // 서비스가 남기는 연결 진단 로그 (부팅 후 재연결 실패 시 원인 확인용)
 const AGENT_LOG_FILE = path.join(DATA_DIR, 'logs', 'agent.log');
 const DEFAULT_SERVER_IP = '127.0.0.1';
@@ -45,6 +52,68 @@ function readJsonSafe(filePath, fallback) {
     }
   } catch (e) {}
   return fallback;
+}
+
+// 공개 폴더 → (이전 버전) 데이터 폴더 순서로 읽기
+function readStatusFile(name, fallback) {
+  const pub = path.join(PUBLIC_DIR, name);
+  return fs.existsSync(pub) ? readJsonSafe(pub, fallback) : readJsonSafe(path.join(DATA_DIR, name), fallback);
+}
+
+// 관리자 권한 여부: 데이터 폴더(관리자·SYSTEM 전용)의 식별 파일을 읽을 수 있는지로 판단
+function hasAgentAccess() {
+  try {
+    fs.accessSync(IDENTITY_FILE, fs.constants.R_OK);
+    fs.readFileSync(IDENTITY_FILE);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function tokenFingerprint(token) {
+  return token ? `SHA256:${crypto.createHash('sha256').update(String(token), 'utf8').digest('hex').slice(0, 12)}` : '';
+}
+
+// ------------------------------------------------------------------
+// 관제 서버 요청 (서비스와 같은 규칙: HTTPS 인증서를 고정했으면 지문이 같을 때만, HTTP 로 내려가지 않음)
+// ------------------------------------------------------------------
+function tlsPin() {
+  const pin = readJsonSafe(TLS_PIN_FILE, {});
+  const preset = String(readJsonSafe(CONFIG_FILE, {}).tls_fingerprint || '').replace(/:/g, '').toLowerCase();
+  return pin.fp || preset || '';
+}
+
+function serverRequest({ hostname, port, path: apiPath, method = 'GET', headers = {}, body = null, timeout = 8000 }) {
+  return new Promise((resolve, reject) => {
+    const pin = tlsPin();
+    const opts = { hostname, port, path: apiPath, method, timeout, headers, agent: false };
+    let req;
+    const send = () => {
+      if (body) req.write(body);
+      req.end();
+    };
+    if (pin) {
+      // 인증서 체인 대신 고정한 SHA-256 지문으로 서버를 확인 (사설 인증서·IP 주소 접속 지원)
+      req = https.request({ ...opts, rejectUnauthorized: false, minVersion: 'TLSv1.2' }, resolve);
+      req.on('socket', (sock) => {
+        sock.once('secureConnect', () => {
+          const raw = sock.getPeerCertificate(false).raw;
+          const fp = raw ? crypto.createHash('sha256').update(raw).digest('hex') : '';
+          if (fp !== pin) {
+            req.destroy(new Error('관제 서버 인증서가 고정된 인증서와 다릅니다 (연결 거부)'));
+            return;
+          }
+          send();
+        });
+      });
+    } else {
+      req = http.request(opts, resolve);
+    }
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    if (!pin) send();
+  });
 }
 
 // 사용자가 'http://192.168.0.10:1557' 형태로 입력해도 순수 호스트명만 추출
@@ -136,18 +205,12 @@ function pingServer(ip, port) {
   return new Promise((resolve) => {
     const cleanHost = normalizeHost(ip);
     const cleanPort = parseInt(port, 10) || DEFAULT_SERVER_PORT;
-    const req = http.get(
-      { hostname: cleanHost, port: cleanPort, path: '/api/health', timeout: 2000 },
-      (res) => {
+    serverRequest({ hostname: cleanHost, port: cleanPort, path: '/api/health', timeout: 2500 })
+      .then((res) => {
         res.resume();
         resolve(res.statusCode === 200);
-      }
-    );
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => {
-      req.destroy();
-      resolve(false);
-    });
+      })
+      .catch(() => resolve(false));
   });
 }
 
@@ -157,7 +220,12 @@ function ensureBootPersistenceAndReconnect() {
 
   // 1. 마지막 연결 서버 설정(agent_config.json) 보존 (없으면 기본값, 이전 형식이면 새 형식으로 정리)
   const cfg = readServerConfig();
-  writeServerConfig(cfg.server_ip, cfg.server_port);
+  try {
+    writeServerConfig(cfg.server_ip, cfg.server_port);
+  } catch (e) {
+    // 표준 사용자로 실행된 경우: 설정·서비스는 관리자 권한이 필요하므로 표시 기능만 동작
+    return;
+  }
 
   // 2. 로그인 자동 실행: 작업 스케줄러(가장 높은 권한, 모든 사용자 로그온, --minimized)
   //    설치 파일이 등록하지만, 누락된 경우를 대비해 실행 시마다 확인 후 재등록한다.
@@ -238,39 +306,28 @@ function sendShutdownLogToServer() {
 
     if (!identity.machine_id || !identity.agent_token) return resolve();
 
-    const baseUrl = `http://${config.server_ip}:${config.server_port}`;
-    const targetUrl = new URL('/api/agent/shutdown', baseUrl);
     const body = JSON.stringify({
       machine_id: identity.machine_id,
       reason: '에이전트 트레이 메뉴에서 프로그램 종료 실행',
     });
-
-    const client = targetUrl.protocol === 'https:' ? https : http;
-    const req = client.request(
-      {
-        hostname: targetUrl.hostname,
-        port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
-        path: targetUrl.pathname,
-        method: 'POST',
-        timeout: 2500,
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body),
-          'X-Agent-Token': identity.agent_token,
-        },
+    serverRequest({
+      hostname: config.server_ip,
+      port: config.server_port,
+      path: '/api/agent/shutdown',
+      method: 'POST',
+      timeout: 2500,
+      body,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+        'X-Agent-Token': identity.agent_token,
       },
-      (res) => {
+    })
+      .then((res) => {
         res.on('data', () => {});
         res.on('end', resolve);
-      }
-    );
-    req.on('error', () => resolve());
-    req.on('timeout', () => {
-      req.destroy();
-      resolve();
-    });
-    req.write(body);
-    req.end();
+      })
+      .catch(() => resolve());
   });
 }
 
@@ -302,20 +359,83 @@ function showWindow(view = 'home') {
 }
 
 ipcMain.handle('get-state', async () => {
-  const identity = readJsonSafe(IDENTITY_FILE, { machine_id: '', agent_token: '' });
+  const id = readJsonSafe(IDENTITY_FILE, { machine_id: '', agent_token: '' });
   const config = readServerConfig();
   const serviceStatus = await checkServiceStatus();
   const serverReachable = await pingServer(config.server_ip, config.server_port);
-  // 서비스가 기록하는 보안 정책 상태 (저장장치 정책 등)
-  const status = readJsonSafe(path.join(DATA_DIR, 'agent_status.json'), {});
-  return { identity, config, serviceStatus, serverReachable, storageMode: status.storage_mode || '' };
+  // 서비스가 기록하는 보안 정책·연결 상태
+  const status = readStatusFile('agent_status.json', {});
+  const pin = readJsonSafe(TLS_PIN_FILE, {});
+  return {
+    // 화면에는 토큰 원문을 보내지 않는다 (지문만 표시 · 콘솔의 '토큰 지문'과 대조)
+    identity: { machine_id: id.machine_id || '', token_fp: tokenFingerprint(id.agent_token) },
+    config,
+    serviceStatus,
+    serverReachable,
+    storageMode: status.storage_mode || '',
+    limited: !hasAgentAccess(),
+    secure: { scheme: status.scheme || (pin.fp ? 'https' : ''), tls_fp: pin.fp || '', control_ok: status.control_ok,
+      control_error: status.control_error || '', server_error: status.server_error || '' },
+  };
 });
 
 ipcMain.handle('get-tasks', () => readTasks().tasks);
 
+const NEED_ADMIN = { ok: false, needAdmin: true, message: '관리자 권한이 필요합니다. [관리자 권한으로 다시 열기]를 누르세요.' };
+
 ipcMain.handle('save-config', async (_event, { ip, port }) => {
-  writeServerConfig(ip, port);
+  try {
+    writeServerConfig(ip, port);
+  } catch (e) {
+    return e.code === 'EPERM' || e.code === 'EACCES' ? NEED_ADMIN : { ok: false, message: `저장 실패: ${e.message}` };
+  }
   return await restartAgentService();
+});
+
+ipcMain.handle('copy-fingerprint', () => {
+  const id = readJsonSafe(IDENTITY_FILE, {});
+  const fp = tokenFingerprint(id.agent_token);
+  if (fp) clipboard.writeText(`${id.machine_id} ${fp}`);
+  return fp;
+});
+
+// 서버를 다시 설치해 서명 키·인증서가 바뀐 경우: 이 PC에 고정된 값을 지우고 다음 연결 값으로 다시 고정
+ipcMain.handle('repin-server', async () => {
+  const r = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['다시 고정', '취소'],
+    defaultId: 1,
+    cancelId: 1,
+    title: '서버 키 다시 고정',
+    message: '이 PC에 고정된 관제 서버의 서명 키와 HTTPS 인증서를 지우고, 다음에 연결하는 서버의 값을 새로 신뢰합니다.',
+    detail: '관리자가 서버를 다시 설치했거나 인증서를 교체했다고 확인한 경우에만 실행하세요. 다른 서버로 바꿔치기된 상황이라면 그 서버를 신뢰하게 됩니다.',
+  });
+  if (r.response !== 0) return { ok: false, message: '취소했습니다.' };
+  try {
+    for (const f of [PUBKEY_FILE, CONTROL_STATE_FILE, TLS_PIN_FILE]) {
+      if (fs.existsSync(f)) fs.unlinkSync(f);
+    }
+  } catch (e) {
+    return e.code === 'EPERM' || e.code === 'EACCES' ? NEED_ADMIN : { ok: false, message: e.message };
+  }
+  return await restartAgentService();
+});
+
+// 표준 사용자로 실행 중일 때: 같은 앱을 관리자 권한으로 다시 실행
+ipcMain.handle('relaunch-admin', () => {
+  app.releaseSingleInstanceLock(); // 새로 뜨는 관리자 권한 창이 실행 잠금을 얻을 수 있도록
+  execFile('powershell.exe', ['-NoProfile', '-Command',
+    `Start-Process -FilePath '${process.execPath.replace(/'/g, "''")}' -ArgumentList '--elevated' -Verb RunAs`],
+  { windowsHide: true }, (err) => {
+    if (!err) {
+      isQuitting = true;
+      if (tray) tray.destroy();
+      app.exit(0);
+    } else {
+      app.requestSingleInstanceLock(); // UAC 취소 시 원래 창 유지
+    }
+  });
+  return true;
 });
 
 ipcMain.handle('open-log', () => {
@@ -340,23 +460,25 @@ function agentRequest(method, apiPath, body, { raw = false, timeout = 8000 } = {
     const identity = readJsonSafe(IDENTITY_FILE, {});
     const config = readServerConfig();
     if (!identity.machine_id || !identity.agent_token) {
-      return resolve({ status: 0, error: '아직 서버에 등록되지 않은 PC입니다. (콘솔에서 승인 후 사용 가능)' });
+      return resolve({ status: 0, error: hasAgentAccess()
+        ? '아직 서버에 등록되지 않은 PC입니다. (콘솔에서 승인 후 사용 가능)'
+        : '표준 사용자 권한으로 실행 중이라 설치 센터를 쓸 수 없습니다. [서버 연결 관리 › 관리자 권한으로 다시 열기]를 이용하세요.' });
     }
     const payload = body === undefined ? null : JSON.stringify(body);
-    const req = http.request(
-      {
-        hostname: config.server_ip,
-        port: config.server_port,
-        path: apiPath,
-        method,
-        timeout,
-        headers: {
-          'X-Machine-ID': identity.machine_id,
-          'X-Agent-Token': identity.agent_token,
-          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
-        },
+    serverRequest({
+      hostname: config.server_ip,
+      port: config.server_port,
+      path: apiPath,
+      method,
+      timeout,
+      body: payload,
+      headers: {
+        'X-Machine-ID': identity.machine_id,
+        'X-Agent-Token': identity.agent_token,
+        ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
       },
-      (res) => {
+    })
+      .then((res) => {
         const chunks = [];
         let size = 0;
         res.on('data', (c) => {
@@ -372,15 +494,9 @@ function agentRequest(method, apiPath, body, { raw = false, timeout = 8000 } = {
           } catch (e) {}
           resolve({ status: res.statusCode, json, error: res.statusCode >= 400 ? json.detail || `서버 오류 (${res.statusCode})` : '' });
         });
-      }
-    );
-    req.on('error', (e) => resolve({ status: 0, error: `관제 서버에 연결할 수 없습니다 (${e.code || e.message})` }));
-    req.on('timeout', () => {
-      req.destroy();
-      resolve({ status: 0, error: '관제 서버 응답 시간 초과' });
-    });
-    if (payload) req.write(payload);
-    req.end();
+      })
+      .catch((e) => resolve({ status: 0, error: e.message === 'timeout' ? '관제 서버 응답 시간 초과'
+        : `관제 서버에 연결할 수 없습니다 (${e.code || e.message})` }));
   });
 }
 
@@ -418,12 +534,13 @@ ipcMain.handle('catalog-request', async (_e, { id }) => {
 // ------------------------------------------------------------------
 // 작업 현황 (서비스가 기록하는 tasks.json → 트레이 메뉴 '진행 중인 작업' / 설정 창)
 // ------------------------------------------------------------------
-const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
+const TASKS_FILE = path.join(PUBLIC_DIR, 'tasks.json');
 let lastTasksStamp = 0;
 let notifiedFinished = null; // 이미 알림을 띄운 완료 작업 ID
 
 function readTasks() {
-  const data = readJsonSafe(TASKS_FILE, { updated: 0, tasks: [] });
+  const data = fs.existsSync(TASKS_FILE) ? readJsonSafe(TASKS_FILE, { updated: 0, tasks: [] })
+    : readJsonSafe(path.join(DATA_DIR, 'tasks.json'), { updated: 0, tasks: [] }); // 이전 버전 서비스
   return { updated: data.updated || 0, tasks: Array.isArray(data.tasks) ? data.tasks : [] };
 }
 
@@ -531,6 +648,15 @@ function createMainWindow(startHidden = false, view = 'home') {
       contextIsolation: true,
       nodeIntegration: false,
     },
+  });
+
+  // 창 안에서 다른 주소로 이동하거나 새 창을 여는 것을 막는다 (외부 링크는 기본 브라우저로)
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (e, url) => {
+    if (!url.startsWith('file://')) e.preventDefault();
   });
 
   mainWindow.on('close', (e) => {

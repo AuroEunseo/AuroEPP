@@ -6,9 +6,11 @@ import { useAgentDecision } from '../hooks/useAgentDecision';
 import { isAgentOnline, isPolicyApplied } from '../utils/agent';
 import { Agent } from '../types';
 
+const DASH_PENDING_MAX = 6; // 대시보드에는 최근 요청 몇 대만 (나머지는 승인 대기 화면에서 검색·일괄 처리)
+
 /** 1. 대시보드 요약 (핵심 KPI 바로가기 + 신규 승인 배너 + 최근 로그) */
 export const DashboardPage: React.FC = () => {
-  const { state, lastRefreshed, fetchState, navigate } = useConsole();
+  const { state, lastRefreshed, fetchState, navigate, role } = useConsole();
   const handleDecision = useAgentDecision();
   const agents = state.agents;
   const pending = state.pending_agents || [];
@@ -149,7 +151,10 @@ export const DashboardPage: React.FC = () => {
           <div className="pending-header" style={{ justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <ShieldCheck size={18} />
-              <span>신규 에이전트 등록 요청 ({pending.length}대) — 즉시 승인 가능</span>
+              <span>
+                신규 에이전트 등록 요청 ({pending.length}대)
+                {pending.length > DASH_PENDING_MAX ? ` — 최근 ${DASH_PENDING_MAX}대만 표시` : ' — 즉시 승인 가능'}
+              </span>
             </div>
             <button
               onClick={() => navigate('pcs-pending')}
@@ -160,7 +165,7 @@ export const DashboardPage: React.FC = () => {
             </button>
           </div>
           <div className="pending-grid">
-            {pending.map((p) => (
+            {[...pending].sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0)).slice(0, DASH_PENDING_MAX).map((p) => (
               <div key={p.machine_id} className="pending-card">
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -170,10 +175,11 @@ export const DashboardPage: React.FC = () => {
                     </span>
                   </div>
                   <div className="mono" style={{ marginTop: 4, fontSize: 11, color: 'var(--accent-text)' }}>
-                    토큰: {p.token_preview}
+                    토큰 지문: {p.token_preview}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
+                  {role === 'admin' && <>
                   <select id={`dash-ring-${p.machine_id}`} defaultValue="ring1" className="select-dark mono">
                     {Object.keys(state.policies).map((r) => (
                       <option key={r} value={r}>{r}</option>
@@ -190,6 +196,7 @@ export const DashboardPage: React.FC = () => {
                   >
                     <CheckCircle2 size={14} /> 승인
                   </button>
+                  </>}
                   <button onClick={() => handleDecision(p.machine_id, false)} className="btn btn-rose">
                     <XCircle size={14} /> 거부
                   </button>

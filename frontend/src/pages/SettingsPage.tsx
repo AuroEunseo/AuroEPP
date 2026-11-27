@@ -5,6 +5,7 @@ import { useAutoStart } from '../hooks/useAutoStart';
 import { THEMES } from '../constants/themes';
 import { PasswordChangeForm } from '../components/PasswordChangeForm';
 import { AccountManager } from '../components/AccountManager';
+import { SecurityPanel } from '../components/SecurityPanel';
 
 /** 5. 설정 (화면 테마 + 관리자 계정/비밀번호 + 콘솔 계정 관리 + Windows 시작 시 자동 실행) */
 export const SettingsPage: React.FC = () => {
@@ -71,6 +72,8 @@ export const SettingsPage: React.FC = () => {
           <PasswordChangeForm onChanged={() => showToast('✓ 비밀번호가 변경되었습니다.')} />
         </div>
       </section>
+
+      <SecurityPanel isAdmin={role === 'admin'} onToast={showToast} />
 
       {role === 'admin' && <AccountManager currentUser={username} onToast={showToast} />}
 

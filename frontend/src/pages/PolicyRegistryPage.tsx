@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Code2, Edit3, Plus, Trash2 } from 'lucide-react';
-import { apiFetch } from '../api';
+import { ApiError, apiFetch, errorMessage } from '../api';
 import { useConsole } from '../context/ConsoleContext';
 import { REGISTRY_BLOCKS, PolicyBlockDef } from '../constants/registryBlocks';
 
 /** 3-1. 레지스트리 정책 관리 (배포 그룹 선택·생성·이름 변경·삭제 + 정책 블록 편집) */
 export const PolicyRegistryPage: React.FC = () => {
-  const { state, fetchState, setLeaveGuard } = useConsole();
+  const { state, fetchState, setLeaveGuard, role } = useConsole();
 
   // 배포 그룹(링) 선택과 편집 중인 정책 초안
   const [ringTab, setRingTabRaw] = useState('ring0');
@@ -102,7 +102,18 @@ export const PolicyRegistryPage: React.FC = () => {
   ));
 
   const savePolicyBlocks = async () => {
-    await apiFetch('/policies', { ring: ringTab, items: draftItems });
+    try {
+      await apiFetch('/policies', { ring: ringTab, items: draftItems });
+    } catch (e) {
+      // 보안 기능(백신·방화벽·저장장치 통제·이벤트 로그 등)에 영향을 주는 경로가 있으면 한 번 더 확인
+      if (e instanceof ApiError && e.status === 409 && e.data?.code === 'RISKY_POLICY') {
+        const list = (e.data.items || []).map((x: string) => `  • ${x}`).join('\n');
+        if (!window.confirm(`${e.message}\n\n${list}\n\n이 값을 그대로 배포할까요?`)) return;
+        await apiFetch('/policies', { ring: ringTab, items: draftItems, confirm_risky: true });
+      } else {
+        throw e;
+      }
+    }
     // 저장된 최신 정책을 먼저 받아온 뒤 초안을 다시 불러온다.
     // (이전에는 갱신 전 상태로 초안을 다시 읽어 화면이 저장 전 값으로 되돌아가는 문제가 있었음)
     await fetchState();
@@ -158,6 +169,9 @@ export const PolicyRegistryPage: React.FC = () => {
           <p className="page-desc">
             드롭다운에서 배포 그룹(Ring)을 선택하거나 이름 변경·신규 생성 후 각 정책 블록을 활성화하세요.
           </p>
+          {role !== 'admin' && (
+            <p className="admin-only-note">운영자 계정은 정책을 조회만 할 수 있습니다. 저장·그룹 변경은 관리자 계정으로 하세요.</p>
+          )}
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
           <select
@@ -229,7 +243,7 @@ export const PolicyRegistryPage: React.FC = () => {
           <button onClick={() => setShowRawJson((v) => !v)} className="btn btn-ghost">
             <Code2 size={14} /> {showRawJson ? '기능 블록 보기' : '원본 JSON'}
           </button>
-          <button onClick={savePolicyBlocks} className="btn btn-primary">
+          <button onClick={() => savePolicyBlocks().catch((e) => alert(errorMessage(e)))} className="btn btn-primary" disabled={role !== 'admin'}>
             정책 저장 및 즉시 배포
           </button>
         </div>

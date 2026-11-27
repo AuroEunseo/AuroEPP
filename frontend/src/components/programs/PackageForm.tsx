@@ -135,6 +135,10 @@ export const PackageForm: React.FC<Props> = ({ kind, initial, pkg, submitLabel, 
             <div style={{ width: '100%' }}>
               에이전트는 SYSTEM 권한으로 화면 없이 설치하므로, 무인 옵션이 없으면 설치 창이 보이지 않는 곳에서 멈췄다가 제한 시간 후 실패합니다.
             </div>
+            <div style={{ width: '100%' }}>
+              설치 로그를 남기는 옵션이 있으면 경로 자리에 <span className="mono">{'{LOG}'}</span> 를 쓰세요. 실패 시 로그 끝부분이 결과에
+              함께 표시됩니다 (예: <span className="mono">/s /l*v {'{LOG}'}</span>). EXE 종료 코드는 제조사마다 의미가 달라 그대로 기록합니다.
+            </div>
           </div>
         )}
       </div>

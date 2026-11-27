@@ -5,7 +5,7 @@ import { AccessLogPanel } from '../components/AccessLogPanel';
 
 /** 4. 로그 관리 (이벤트 로그 검색 + 콘솔 접속 로그) */
 export const LogsPage: React.FC = () => {
-  const { state, fetchState, lastRefreshed } = useConsole();
+  const { state, fetchState, lastRefreshed, role } = useConsole();
   const [logSearch, setLogSearch] = useState('');
   const filteredEvents = state.events.filter((ev) => {
     if (!logSearch.trim()) return true;
@@ -61,7 +61,7 @@ export const LogsPage: React.FC = () => {
         </div>
       </section>
 
-      <AccessLogPanel />
+      {role === 'admin' && <AccessLogPanel />}
     </>
   );
 };

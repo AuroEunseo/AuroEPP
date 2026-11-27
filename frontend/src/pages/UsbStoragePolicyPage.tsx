@@ -27,7 +27,10 @@ const modeIcon = (m: StorageMode, size = 13) =>
 
 /** 장치 보안 › 저장장치 정책: PC별 허용 · 읽기 전용 · 차단 · 임시 허용 */
 export const UsbStoragePolicyPage: React.FC = () => {
-  const { state, fetchState, showToast, navigate, lastRefreshed } = useConsole();
+  const { state, fetchState, showToast, navigate, lastRefreshed, role } = useConsole();
+  const isAdmin = role === 'admin';
+  // 운영자는 '차단'(통제 강화)만 할 수 있고, 허용·읽기 전용·임시 허용은 관리자 전용
+  const canSet = (m: StorageMode) => isAdmin || m === 'block';
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState('');
@@ -60,7 +63,12 @@ export const UsbStoragePolicyPage: React.FC = () => {
 
   const apply = async (mode: StorageMode, ids: string[], minutes?: number) => {
     if (!ids.length) return alert('적용할 PC를 선택하세요.');
-    const target = ids.length === 1 ? state.agents.find((a) => a.machine_id === ids[0])?.hostname : `선택한 ${ids.length}대 PC`;
+    const picked = state.agents.filter((a) => ids.includes(a.machine_id));
+    const offline = picked.filter((a) => !a.online).length;
+    const names = picked.slice(0, 10).map((a) => a.hostname).join(', ') + (picked.length > 10 ? ` 외 ${picked.length - 10}대` : '');
+    const target = ids.length === 1
+      ? picked[0]?.hostname
+      : `선택한 ${ids.length}대 PC (켜짐 ${ids.length - offline}대 · 꺼짐 ${offline}대)\n대상: ${names}`;
     const what = minutes
       ? `${TEMP_OPTIONS.find((o) => o.minutes === minutes)?.label} 동안 임시 허용합니다. 기간이 끝나면 원래 정책으로 자동 복귀합니다.`
       : mode === 'block'
@@ -77,8 +85,12 @@ export const UsbStoragePolicyPage: React.FC = () => {
     const failed = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
     await fetchState();
     loadSummary();
-    if (failed.length) alert(`${ids.length - failed.length}대 적용 요청, ${failed.length}대 실패: ${errorMessage(failed[0].reason)}`);
-    else showToast(`✓ ${ids.length}대에 '${minutes ? '임시 허용' : modeLabel(mode)}' 정책을 보냈습니다. 켜져 있는 PC는 바로 적용됩니다.`);
+    // 결과는 '요청 실패 / 켜진 PC(적용 확인 대기) / 꺼진 PC(다음 연결 시)' 로 나눠 보여 준다
+    const okIds = ids.filter((_, i) => results[i].status === 'fulfilled');
+    const offOk = state.agents.filter((a) => okIds.includes(a.machine_id) && !a.online).length;
+    const summary = `요청 성공 ${okIds.length}대 (켜진 PC ${okIds.length - offOk}대는 적용 확인 중 · 꺼진 PC ${offOk}대는 다음 연결 시 적용)`;
+    if (failed.length) alert(`${summary}\n요청 실패 ${failed.length}대: ${errorMessage(failed[0].reason)}`);
+    else showToast(`✓ '${minutes ? '임시 허용' : modeLabel(mode)}' ${summary}`);
     setSelected(new Set());
   };
 
@@ -144,12 +156,13 @@ export const UsbStoragePolicyPage: React.FC = () => {
           <div className="bulk-bar">
             <span><b>{selected.size}대</b> 선택됨</span>
             {STORAGE_MODES.map((m) => (
-              <button key={m.key} disabled={busy} className={`btn ${m.key === 'block' ? 'btn-rose' : m.key === 'readonly' ? 'btn-amber' : 'btn-emerald'}`}
+              <button key={m.key} disabled={busy || !canSet(m.key)} title={canSet(m.key) ? '' : '관리자 전용'}
+                className={`btn ${m.key === 'block' ? 'btn-rose' : m.key === 'readonly' ? 'btn-amber' : 'btn-emerald'}`}
                 onClick={() => apply(m.key, ids)}>
                 {modeIcon(m.key)} {m.label}
               </button>
             ))}
-            <select className="select-dark" disabled={busy} value="" onChange={(e) => e.target.value && apply('allow', ids, Number(e.target.value))}>
+            <select className="select-dark" disabled={busy || !isAdmin} title={isAdmin ? '' : '관리자 전용'} value="" onChange={(e) => e.target.value && apply('allow', ids, Number(e.target.value))}>
               <option value="">임시 허용…</option>
               {TEMP_OPTIONS.map((o) => <option key={o.minutes} value={o.minutes}>{o.label}</option>)}
             </select>
@@ -196,7 +209,11 @@ export const UsbStoragePolicyPage: React.FC = () => {
                       )}
                     </td>
                     <td>
-                      {pending ? (
+                      {a.usb_apply_msg ? (
+                        <span className="cell-sub" style={{ color: '#ef4444' }} title={a.usb_apply_msg}>
+                          ✕ 적용 실패 (10분 뒤 자동 재시도): {a.usb_apply_msg.slice(0, 60)}
+                        </span>
+                      ) : pending ? (
                         <span className="cell-sub" style={{ color: 'var(--text-secondary)' }}>
                           {a.online ? '적용 확인 중…' : '다음 연결 시 적용'}
                         </span>
@@ -207,7 +224,8 @@ export const UsbStoragePolicyPage: React.FC = () => {
                     <td style={{ textAlign: 'right' }}>
                       <div className="seg">
                         {STORAGE_MODES.map((m) => (
-                          <button key={m.key} disabled={busy || (mode === m.key && !a.usb_temp_until)} title={m.desc}
+                          <button key={m.key} disabled={busy || (mode === m.key && !a.usb_temp_until) || !canSet(m.key)}
+                            title={canSet(m.key) ? m.desc : `${m.desc} (관리자 전용)`}
                             className={`seg-btn ${mode === m.key ? `on ${m.key}` : ''}`}
                             onClick={() => apply(m.key, [a.machine_id])}>
                             {m.label}

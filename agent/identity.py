@@ -14,6 +14,8 @@ if IS_WIN:
     import winreg
 
 from config import DATA_DIR as STATE_DIR  # noqa: E402  (서비스·트레이와 같은 데이터 폴더)
+from config import load_enroll_key  # noqa: E402
+import transport  # noqa: E402
 from agent_log import get_logger  # noqa: E402
 
 IDENTITY_FILE = os.path.join(STATE_DIR, "identity.json")
@@ -135,9 +137,9 @@ def wait_for_approval(server_url, agent_ver: str = "1.0", stop_event=None, wait_
             req = urllib.request.Request(
                 f"{server_url() if callable(server_url) else server_url}/api/agents/register",
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-Enroll-Key": load_enroll_key()},
             )
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with transport.urlopen(req, timeout=12) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
             net_backoff = 2
             status = res.get("status")
@@ -148,6 +150,10 @@ def wait_for_approval(server_url, agent_ver: str = "1.0", stop_event=None, wait_
                 return ident
         except urllib.error.HTTPError as e:
             net_backoff = 2
+            if e.code == 429:
+                log.warning("등록 요청 제한 (서버 혼잡/승인 대기 상한) → 60초 후 재시도")
+                sleep(60)
+                continue
             if e.code == 403:
                 if last_state != "rejected":
                     log.warning("등록 거부 상태 (콘솔에서 거부 해제 필요)")

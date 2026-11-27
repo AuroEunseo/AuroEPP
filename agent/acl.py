@@ -8,6 +8,7 @@ ProgramData 기본 권한은 일반 사용자도 하위에 폴더·파일을 새
   1) 관리자/SYSTEM/TrustedInstaller 가 아닌 사용자가 만든 항목을 찾아 기록 (서명 공개키는 삭제 → 재고정)
   2) 소유자를 Administrators 로 변경
   3) SYSTEM·Administrators 만 전체 권한, 상속 끊기, 하위 항목은 이 권한을 상속하도록 초기화
+     (예외: public 폴더 하위는 일반 사용자 읽기 허용 — 트레이 앱이 작업 현황을 표시)
   4) 쓰기 확인에 실패하면 원래(ProgramData 기본) 권한으로 되돌린다
 """
 import os
@@ -134,6 +135,13 @@ def harden_data_dir() -> list[str]:
         if code not in (0, 1):  # 1 = 일부 항목 실패(/C 로 계속 진행)
             log.warning("권한 설정 실패 (icacls %s): %s", " ".join(args[1:3]), out[:200])
 
+    # 트레이 표시용 공개 폴더: 일반 사용자(Users)는 읽기만 (작업 현황·정책 상태, 비밀값 없음)
+    public = os.path.join(DATA_DIR, "public")
+    try:
+        os.makedirs(public, exist_ok=True)
+        _icacls(public, "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/C", "/Q")
+    except OSError as e:
+        log.warning("공개 상태 폴더 준비 실패: %s", e)
     if not _probe():
         log.warning("권한 보강 후 쓰기 확인 실패 → 기본 권한으로 되돌림")
         _icacls(DATA_DIR, "/reset", "/C", "/Q")

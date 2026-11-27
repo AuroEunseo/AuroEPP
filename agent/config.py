@@ -31,7 +31,7 @@ def _normalize_host(raw: str) -> str:
     return host or DEFAULT_SERVER_IP
 
 
-def load_server_url() -> str:
+def load_server_address() -> tuple[str, int]:
     ip, port = DEFAULT_SERVER_IP, DEFAULT_SERVER_PORT
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -46,4 +46,20 @@ def load_server_url() -> str:
                 port = int(m.group(2) or DEFAULT_SERVER_PORT)
     except (OSError, ValueError, TypeError):
         pass
-    return f"http://{ip}:{port}"
+    return ip, port
+
+
+def load_enroll_key() -> str:
+    """등록 키 (서버 설정 enrollment_key 와 같아야 등록 요청이 받아들여짐). 설치 시 agent_config.json 에 기록"""
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return str(json.load(f).get("enroll_key") or "")[:128]
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def load_server_url() -> str:
+    """https://주소:포트 또는 http://주소:포트 (HTTPS 여부와 인증서 고정은 transport 가 판단)"""
+    import transport
+
+    return transport.server_url()

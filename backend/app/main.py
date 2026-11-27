@@ -78,7 +78,22 @@ DEFAULT_TARGET_RELEASE = os.getenv("AURORA_TARGET_RELEASE", "25H2").strip() or "
 LEGACY_TARGET_RELEASES = {"24H2"}
 
 POLICY_ROOT = "SOFTWARE\\POLICIES\\"
+# SOFTWARE\Policies 아래라도 보안 기능을 끌 수 있는 경로 (저장 전에 관리자에게 한 번 더 확인)
+RISKY_POLICY_PATHS = (
+    "\\MICROSOFT\\WINDOWS DEFENDER", "\\MICROSOFT\\MICROSOFT ANTIMALWARE", "\\MICROSOFT\\WINDOWSFIREWALL",
+    "\\MICROSOFT\\WINDOWS\\REMOVABLESTORAGEDEVICES", "\\MICROSOFT\\WINDOWS\\EVENTLOG",
+    "\\MICROSOFT\\WINDOWS\\SYSTEM", "\\MICROSOFT\\WINDOWS NT\\TERMINAL SERVICES",
+    "\\MICROSOFT\\WINDOWS\\DEVICEGUARD", "\\MICROSOFT\\FVE",
+)
 ADMIN_DEPS = [Depends(verify_admin), Depends(require_ready)]
+# 관리자 전용: 통제를 약화하거나(저장장치 허용·정책 변경) PC 신원을 바꾸는(승인·토큰 폐기·삭제) 기능
+ADMIN_ONLY_DEPS = [Depends(require_admin_role), Depends(require_ready)]
+OPERATOR_COMMANDS = {"scan", "install_all", "install_kb", "hide_kb", "unhide_kb"}  # 운영자도 보낼 수 있는 명령
+
+
+def _need_admin(actor: dict, what: str) -> None:
+    if actor.get("role") != "admin":
+        raise HTTPException(status_code=403, detail=f"관리자 권한이 필요한 기능입니다 ({what}).")
 
 
 def policy_hash(items: list) -> str:
@@ -87,6 +102,16 @@ def policy_hash(items: list) -> str:
 
 def log_event(db: Session, host: str, msg: str):
     db.add(EventLog(ts=time.time(), host=host, msg=msg[:500]))
+
+
+def log_event_safe(host: str, msg: str) -> None:
+    """요청 DB 세션 밖에서 기록 (실패해도 무시)"""
+    try:
+        with SessionLocal() as db:
+            log_event(db, host, msg)
+            db.commit()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _update_event_time(item: dict, fallback: float) -> float:
@@ -101,6 +126,10 @@ USB_MODE_LABEL = {"allow": "허용", "readonly": "읽기 전용", "block": "차�
 BOARD_SERIAL_PLACEHOLDERS = {"", "DEFAULT STRING", "TO BE FILLED BY O.E.M.", "NONE", "N/A", "NOT APPLICABLE",
                              "BASE BOARD SERIAL NUMBER", "SYSTEM SERIAL NUMBER", "0", "00000000", "123456789"}
 COMMAND_ACK_RESEND_SEC = 90  # 수신 확인이 없는 명령은 이 시간 뒤 다시 전달 (에이전트가 중복 실행을 막음)
+
+
+def token_fingerprint(token_hash: str) -> str:
+    return f"SHA256:{(token_hash or '')[:12]}"
 
 
 def command_key(c: AgentCommand) -> str:
@@ -130,6 +159,24 @@ def notify_console_once(db: Session, level: str, category: str, title: str, mess
     )
     if not recent:
         notify_console(db, level, category, title, message, machine_id)
+
+
+def notify_console_merge(db: Session, level: str, category: str, title: str, message: str = "",
+                         machine_id: str = "", within_sec: int = 3600) -> None:
+    """같은 제목의 확인하지 않은 알림이 최근에 있으면 새로 만들지 않고 '누적 N건'으로 합친다"""
+    n = (
+        db.query(Notification)
+        .filter(Notification.title == title, Notification.ts > time.time() - within_sec)
+        .order_by(Notification.id.desc())
+        .first()
+    )
+    if not n:
+        notify_console(db, level, category, title, message, machine_id)
+        return
+    m = re.match(r"^\[누적 (\d+)건\] ", n.message or "")
+    count = (int(m.group(1)) if m else 1) + 1
+    n.message = f"[누적 {count}건] {message}"[:1000]
+    n.ts = time.time()
 
 
 def notify_console(db: Session, level: str, category: str, title: str, message: str = "", machine_id: str = ""):
@@ -325,6 +372,32 @@ def _presence_worker():
 
 
 _DATA_DIR_WARNING = ""
+_SIGNING_KEY_EXISTED = True
+KEY_STATE_FILE = os.path.join(BASE_DIR, "key_state.json")
+
+
+def _check_signing_key(db: Session) -> None:
+    """서명 키가 바뀌었는지 확인 (서버 재설치·키 분실 시 기존 PC가 모든 정책·명령을 거부하게 됨)"""
+    fp = packages.signing_fingerprint()
+    try:
+        with open(KEY_STATE_FILE, "r", encoding="utf-8") as f:
+            prev = json.load(f).get("signing_fp", "")
+    except (OSError, ValueError):
+        prev = ""
+    active = db.query(func.count(Agent.machine_id)).filter(Agent.status == "active").scalar() or 0
+    if active and ((prev and prev != fp) or (not prev and not _SIGNING_KEY_EXISTED)):
+        notify_console(
+            db, "error", "security", "서버 서명 키가 새로 만들어졌습니다",
+            f"관리 중인 PC {active}대는 이전 서명 키를 고정하고 있어 정책·명령·프로그램 배포를 거부합니다. "
+            "백업해 둔 signing.key(서버 데이터 폴더)를 복원한 뒤 서버를 다시 시작하세요. "
+            "복원할 수 없다면 각 PC의 에이전트 앱 [서버 연결 관리 › 서버 키 다시 고정]을 관리자 권한으로 실행해야 합니다.",
+        )
+        log_event(db, "server", f"서명 키 변경 감지: {prev[:12] or '(기록 없음)'} → {fp[:12]}")
+    try:
+        with open(KEY_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"signing_fp": fp, "checked": time.time()}, f)
+    except OSError:
+        pass
 
 
 def _startup_sequence():
@@ -339,6 +412,10 @@ def _startup_sequence():
     st = get_status()
     if st["ready"]:
         with SessionLocal() as db:
+            try:
+                _check_signing_key(db)
+            except Exception:  # noqa: BLE001
+                pass
             if st["rebuilt_tables"]:
                 notify_console(
                     db, "info", "system", "DB 구조가 갱신되었습니다",
@@ -410,8 +487,9 @@ def notify_ring_realtime(db: Session, ring: str, event_type: str = "policy"):
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global _DATA_DIR_WARNING
+    global _DATA_DIR_WARNING, _SIGNING_KEY_EXISTED
     _DATA_DIR_WARNING = secure_data_dir()
+    _SIGNING_KEY_EXISTED = os.path.exists(packages.SIGNING_KEY_FILE)
     accounts.init_accounts_db()
     threading.Thread(target=_startup_sequence, daemon=True).start()
     threading.Thread(target=_periodic_worker, daemon=True).start()
@@ -427,12 +505,40 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="AURORA Endpoint Control API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# 콘솔 화면은 같은 서버가 제공하므로(같은 출처) 교차 출처 호출은 기본 차단.
+# 다른 주소에서 API 를 써야 할 때만 server_config.json 의 cors_origins 에 명시한다.
+if SERVER_CONFIG.get("cors_origins"):
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=SERVER_CONFIG["cors_origins"],
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
+        allow_headers=["Content-Type", "X-Session-Token", "X-File-Name"],
+    )
+
+SECURITY_HEADERS = {
+    # React 화면은 인라인 style 속성을 쓰므로 style-src 에만 'unsafe-inline' 허용 (스크립트는 같은 출처만)
+    # 화면 글꼴(Google Fonts)만 외부 허용 — 인터넷이 막힌 환경에서는 시스템 글꼴로 자동 대체
+    "content-security-policy": "default-src 'self'; script-src 'self'; "
+                               "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                               "img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self'; "
+                               "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "permissions-policy": "camera=(), microphone=(), geolocation=()",
+}
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    if request.url.path.startswith("/api/"):
+        resp.headers.setdefault("cache-control", "no-store")
+    if SERVER_CONFIG.get("tls"):
+        resp.headers.setdefault("strict-transport-security", "max-age=31536000")
+    return resp
 
 # 프로그램 배포 API (SPA 기본 경로보다 먼저 등록해야 함)
 app.include_router(packages.router)
@@ -451,11 +557,47 @@ def health():
 # 1. 에이전트 통신 API (무인 등록, 체크인, 실시간 스트림, 종료 보고)
 # ==========================================
 
+_register_hits: dict[str, list[float]] = {}
+_register_lock = threading.Lock()
+
+
+def _register_guard(db: Session, request: Request, ip: str, x_enroll_key: str) -> None:
+    """새 등록(또는 새 토큰 재등록) 요청 남용 방지: 등록 키 · IP별 빈도 · 승인 대기 상한"""
+    key = SERVER_CONFIG.get("enrollment_key") or ""
+    if key and not secrets.compare_digest(key.encode(), (x_enroll_key or "").encode()):
+        notify_console_once(db, "warn", "security", f"등록 키 불일치: {ip}",
+                            f"등록 키가 없거나 다른 에이전트 등록 요청을 거부했습니다 (요청 IP {ip}). "
+                            "정상 PC라면 에이전트 설치 시 등록 키(agent_config.json 의 enroll_key)를 확인하세요.",
+                            within_sec=3600)
+        db.commit()
+        raise HTTPException(status_code=403, detail="등록 키가 올바르지 않습니다. 관리자에게 문의하세요.")
+    now = time.time()
+    with _register_lock:
+        hits = [t for t in _register_hits.get(ip, []) if now - t < 60]
+        if len(hits) >= SERVER_CONFIG.get("register_per_min", 20):
+            _register_hits[ip] = hits
+            raise HTTPException(status_code=429, detail="등록 요청이 너무 많습니다. 잠시 후 다시 시도하세요.")
+        hits.append(now)
+        _register_hits[ip] = hits
+        if len(_register_hits) > 5000:
+            for k in [k for k, v in _register_hits.items() if not v or now - v[-1] > 60]:
+                _register_hits.pop(k, None)
+    pending = db.query(func.count(Agent.machine_id)).filter(Agent.status == "pending").scalar() or 0
+    if pending >= SERVER_CONFIG.get("max_pending", 200):
+        notify_console_once(db, "warn", "security", "승인 대기 PC 상한 도달",
+                            f"승인 대기 PC가 {pending}대로 상한에 도달해 새 등록 요청을 받지 않습니다. "
+                            "승인 대기 목록에서 불필요한 요청을 거부하거나 일괄 정리하세요.", within_sec=3600)
+        db.commit()
+        raise HTTPException(status_code=429, detail="승인 대기 PC가 너무 많아 등록을 받을 수 없습니다.")
+
+
 @app.post("/api/agents/register", dependencies=[Depends(require_ready)])
-def register_agent(req: RegisterRequest, request: Request, db: Session = Depends(get_db)):
+def register_agent(req: RegisterRequest, request: Request, db: Session = Depends(get_db),
+                   x_enroll_key: str = Header(default="")):
     """에이전트 PC가 자체 생성한 토큰 + PC이름 + OS버전을 전송해 등록 요청 (승인 대기 중 15초마다 반복)"""
     t_hash = hash_token(req.agent_token)
-    preview = f"{req.agent_token[:6]}...{req.agent_token[-4:]}" if len(req.agent_token) > 10 else "***"
+    # 화면에는 토큰 대신 지문(토큰 SHA-256 앞 12자리)만 표시 — 에이전트 앱의 '토큰 지문'과 대조
+    preview = token_fingerprint(t_hash)
     ip = client_ip(request)
 
     agent = db.query(Agent).filter(Agent.machine_id == req.machine_id).first()
@@ -492,6 +634,7 @@ def register_agent(req: RegisterRequest, request: Request, db: Session = Depends
             db.commit()
             raise HTTPException(status_code=409, detail="이미 다른 토큰으로 등록된 PC입니다. 관리자에게 토큰 폐기를 요청하세요.")
 
+        _register_guard(db, request, ip, x_enroll_key)
         was_active = False
         agent.hostname = req.hostname
         agent.os_name = req.os_name
@@ -513,6 +656,7 @@ def register_agent(req: RegisterRequest, request: Request, db: Session = Depends
         if was_active:
             close_agent_stream(req.machine_id)
     else:
+        _register_guard(db, request, ip, x_enroll_key)
         agent = Agent(
             machine_id=req.machine_id,
             hostname=req.hostname,
@@ -528,8 +672,10 @@ def register_agent(req: RegisterRequest, request: Request, db: Session = Depends
         )
         db.add(agent)
         log_event(db, req.hostname, f"신규 PC 등록 대기 ({req.os_name} / {req.os_build})")
-        notify_console(db, "info", "register", f"신규 PC 등록 요청: {req.hostname}",
-                       f"{req.os_name} / {req.os_build} · {ip}", req.machine_id)
+        # 여러 대가 한꺼번에 등록을 요청해도 알림은 1건으로 합쳐서 표시 (최근 요청 PC 표시)
+        notify_console_merge(db, "info", "register", "신규 PC 등록 요청",
+                             f"최근 요청: {req.hostname} ({req.os_name} / {req.os_build} · {ip}) — 승인 대기 PC 목록에서 확인하세요.",
+                             req.machine_id)
 
     db.commit()
     return {"status": "pending", "message": "콘솔 관리자의 승인을 기다리는 중입니다."}
@@ -631,9 +777,17 @@ def _store_reg_changes(db: Session, agent: Agent, changes: list[dict]):
         ).delete(synchronize_session=False)
 
 
-RESULT_CATEGORY = {"policy": "policy", "reg_rollback": "rollback", "security_check": "security"}
+RESULT_CATEGORY = {"policy": "policy", "reg_rollback": "rollback", "security_check": "security",
+                   "control_signature": "security", "endpoint_queue": "security", "dlp_audit": "security",
+                   "security_log": "security",
+                   "usb_storage_policy": "security"}
 RESULT_TITLE = {
     "policy": "정책 적용 실패",
+    "control_signature": "서명 검증 실패 — 정책·명령 적용 거부",
+    "endpoint_queue": "장치 기록 대기열 경고",
+    "dlp_audit": "파일 반출 감사 경고",
+    "security_log": "Windows 보안 로그 크기 설정 실패",
+    "usb_storage_policy": "저장장치 정책 적용 실패",
     "security_check": "에이전트 보안 점검 경고",
     "reg_rollback": "레지스트리 롤백",
     "update": "업데이트 작업 실패",
@@ -709,6 +863,8 @@ def agent_checkin(
     agent.ip = client_ip(request)
 
     agent.last_seen = now
+    if not (agent.token_preview or "").startswith("SHA256:"):
+        agent.token_preview = token_fingerprint(agent.token_hash)  # 이전 버전의 토큰 일부 표시 제거
     agent.applied_hash = req.applied_hash
     agent.reboot_required = req.reboot_required
     agent.hotfix = req.hotfix
@@ -742,6 +898,7 @@ def agent_checkin(
         if rtype == "usb_storage_policy":
             mode = str(r.get("mode") or ("block" if agent.usb_storage_blocked else "allow"))
             agent.usb_mode_applied = mode if ok else None
+            agent.usb_apply_msg = "" if ok else out[:256]
             agent.usb_storage_applied = (mode == "block") if ok else None
         log_event(db, agent.hostname, f"{'OK' if ok else 'FAIL'} [{rtype}]: {out}")
 
@@ -871,15 +1028,29 @@ def agent_checkin(
         rule_map[r.kb] = r.action
     rules_out = [{"kb": k, "action": v} for k, v in sorted(rule_map.items())]
 
+    usb_mode = effective_usb_mode(agent)
+    policy_out = {"items": pol_items, "hash": policy_hash(pol_items)}
+    # 정책·규칙·저장장치·명령 전체를 서버 서명 키로 서명 (에이전트 1.2.0 이상은 서명이 맞을 때만 적용).
+    # 대상 PC(mid)와 발행 시각(iat)을 함께 서명해 다른 PC로 옮기거나 예전 응답을 다시 보내는 것을 막는다.
+    control = {
+        "v": 1, "mid": agent.machine_id, "iat": now,
+        "policy": policy_out, "rules": rules_out, "rules_hash": policy_hash(rules_out),
+        "usb": {"mode": usb_mode, "temp_until": agent.usb_temp_until,
+                "temp_prev": (agent.usb_temp_prev or "block") if agent.usb_temp_until else ""},
+        "commands": commands_out,
+        "security_log_mb": SERVER_CONFIG.get("security_log_mb", 128),
+    }
     db.commit()
     return {
-        "policy": {"items": pol_items, "hash": policy_hash(pol_items)},
+        # 이전 버전 에이전트 호환 필드 (서명 없음)
+        "policy": policy_out,
         "rules": rules_out,
         "rules_hash": policy_hash(rules_out),
         "commands": commands_out,
-        "usb_storage_blocked": effective_usb_mode(agent) == "block",
-        "usb_mode": effective_usb_mode(agent),
+        "usb_storage_blocked": usb_mode == "block",
+        "usb_mode": usb_mode,
         "signing_pubkey": packages.public_key_b64(),
+        "control": packages.sign_payload(control),
     }
 
 
@@ -950,11 +1121,18 @@ def login(req: LoginRequest, request: Request):
     ok, msg, must_change = accounts.authenticate(req.username, req.password, ip)
     write_access_log(req.username, ip, "login" if ok else "login_fail", ok, "" if ok else msg)
     if not ok:
-        if accounts.is_locked_out(req.username, ip) and get_status()["ready"]:
+        remain = accounts.lock_remaining(req.username, ip)
+        if remain:
+            msg = accounts.LOCK_MSG.get(accounts.lock_kind(req.username, ip), msg)  # 이번 실패로 잠긴 경우 안내 문구 통일
+        if remain and get_status()["ready"]:
             with SessionLocal() as db:
-                notify_console(db, "warn", "security", "콘솔 로그인 잠금",
-                               f"계정 '{req.username[:32]}' / {ip} 에서 로그인 실패가 반복되어 5분간 잠겼습니다.")
+                # 같은 계정·IP 잠금 알림은 잠금 기간 동안 한 번만
+                notify_console_once(db, "warn", "security", f"콘솔 로그인 잠금: {req.username[:32]} / {ip}",
+                                    f"계정 '{req.username[:32]}' / {ip} 에서 로그인 실패가 반복되어 잠겼습니다. ({msg})",
+                                    within_sec=accounts.LOGIN_ACCOUNT_LOCK_SEC)
                 db.commit()
+            m, sec = divmod(remain, 60)
+            msg = f"{msg} (남은 시간 약 {m}분 {sec:02d}초)"
         raise HTTPException(status_code=401, detail=msg)
     username = accounts.canonical_username(req.username)
     token = accounts.create_session(username, ip)
@@ -1159,7 +1337,7 @@ def change_account_role(username: str, req: AccountRoleRequest, request: Request
     return {"ok": True, "message": msg}
 
 
-@app.get("/api/access-logs", dependencies=ADMIN_DEPS)
+@app.get("/api/access-logs", dependencies=ADMIN_ONLY_DEPS)
 def list_access_logs(db: Session = Depends(get_db)):
     rows = db.query(AccessLog).order_by(AccessLog.id.desc()).limit(200).all()
     return [
@@ -1206,6 +1384,7 @@ def _serialize_agent(a: Agent, pol_dict: dict, now: float) -> dict:
         "usb_storage_applied": a.usb_storage_applied,
         "usb_mode": effective_usb_mode(a),
         "usb_mode_applied": a.usb_mode_applied,
+        "usb_apply_msg": a.usb_apply_msg or "",
         "usb_temp_until": a.usb_temp_until,
         "board_serial": a.board_serial or "",
     }
@@ -1368,7 +1547,7 @@ def refresh_history(machine_id: str, db: Session = Depends(get_db)):
     return {"ok": True, "queued": queued}
 
 
-@app.post("/api/agents/{machine_id}/registry/{change_id}/rollback", dependencies=ADMIN_DEPS)
+@app.post("/api/agents/{machine_id}/registry/{change_id}/rollback", dependencies=ADMIN_ONLY_DEPS)
 def rollback_registry_change(machine_id: str, change_id: int, db: Session = Depends(get_db)):
     agent = _get_agent_or_404(db, machine_id)
     ch = db.query(RegistryChange).filter(
@@ -1461,10 +1640,12 @@ def trigger_catalog_sync(db: Session = Depends(get_db)):
 
 
 @app.post("/api/agents/{machine_id}/decision", dependencies=ADMIN_DEPS)
-def decide_pending_agent(machine_id: str, req: DecisionRequest, db: Session = Depends(get_db)):
+def decide_pending_agent(machine_id: str, req: DecisionRequest, db: Session = Depends(get_db),
+                         actor: dict = Depends(verify_admin)):
     agent = _get_agent_or_404(db, machine_id)
 
     if req.approve:
+        _need_admin(actor, "PC 승인")
         # 승인 전 통신 확인: 승인 대기 중인 에이전트는 15초마다 등록 요청을 보내므로
         # 최근 PENDING_ALIVE_SEC 이내에 요청이 없으면 에이전트가 응답하지 않는 것으로 판단
         if time.time() - (agent.last_seen or 0) > PENDING_ALIVE_SEC:
@@ -1474,11 +1655,13 @@ def decide_pending_agent(machine_id: str, req: DecisionRequest, db: Session = De
             )
         agent.status = "active"
         agent.ring = req.ring
+        if not agent.usb_mode:  # 새로 승인한 PC는 설정의 '신규 PC 기본 저장장치 정책'을 적용
+            set_usb_mode(agent, SERVER_CONFIG.get("default_usb_mode", "allow"))
         db.add(AgentCommand(machine_id=agent.machine_id, cmd_type="scan", payload_json="{}", created_at=time.time()))
-        log_event(db, "console", f"에이전트 승인 완료: {agent.hostname} ({req.ring})")
+        log_event(db, "console", f"에이전트 승인 완료: {agent.hostname} ({req.ring}, 저장장치 {USB_MODE_LABEL[effective_usb_mode(agent)]}) (by {actor['username']})")
     else:
         agent.status = "rejected"
-        log_event(db, "console", f"에이전트 등록 거부됨: {agent.hostname}")
+        log_event(db, "console", f"에이전트 등록 거부됨: {agent.hostname} (by {actor['username']})")
 
     db.commit()
     if req.approve:
@@ -1488,7 +1671,22 @@ def decide_pending_agent(machine_id: str, req: DecisionRequest, db: Session = De
     return {"ok": True}
 
 
-@app.post("/api/agents/{machine_id}/unreject", dependencies=ADMIN_DEPS)
+@app.post("/api/agents/bulk-reject", dependencies=ADMIN_DEPS)
+def bulk_reject_pending(payload: dict, db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
+    """승인 대기 PC 여러 대를 한 번에 거부 (등록 폭주·잘못된 요청 정리용, 운영자도 가능)"""
+    ids = [str(x) for x in (payload.get("machine_ids") or [])][:5000]
+    if not ids:
+        raise HTTPException(status_code=400, detail="거부할 PC를 선택하세요.")
+    rows = db.query(Agent).filter(Agent.machine_id.in_(ids), Agent.status == "pending").all()
+    for a in rows:
+        a.status = "rejected"
+        close_agent_stream(a.machine_id)
+    log_event(db, "console", f"승인 대기 PC 일괄 거부 {len(rows)}대 (by {actor['username']})")
+    db.commit()
+    return {"ok": True, "rejected": len(rows)}
+
+
+@app.post("/api/agents/{machine_id}/unreject", dependencies=ADMIN_ONLY_DEPS)
 def unreject_agent(machine_id: str, db: Session = Depends(get_db)):
     """거부 PC 목록에서 제거 → 승인 대기로 되돌림 (에이전트의 다음 등록 요청부터 '응답 확인됨'으로 표시)"""
     agent = _get_agent_or_404(db, machine_id)
@@ -1500,44 +1698,75 @@ def unreject_agent(machine_id: str, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
-@app.post("/api/agents/{machine_id}/revoke", dependencies=ADMIN_DEPS)
-def revoke_agent_token(machine_id: str, db: Session = Depends(get_db)):
+@app.post("/api/agents/{machine_id}/revoke", dependencies=ADMIN_ONLY_DEPS)
+def revoke_agent_token(machine_id: str, db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
     agent = _get_agent_or_404(db, machine_id)
     agent.status = "pending"
     agent.token_hash = "REVOKED"
-    log_event(db, "console", f"토큰 폐기 및 재인증 대기 전환: {agent.hostname}")
+    log_event(db, "console", f"토큰 폐기 및 재인증 대기 전환: {agent.hostname} (by {actor['username']})")
     db.commit()
     close_agent_stream(machine_id)
     return {"ok": True}
 
 
-@app.delete("/api/agents/{machine_id}", dependencies=ADMIN_DEPS)
-def delete_agent(machine_id: str, db: Session = Depends(get_db)):
+@app.post("/api/agents/bulk-delete", dependencies=ADMIN_ONLY_DEPS)
+def bulk_delete_unregistered(payload: dict, db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
+    """미등록 PC(승인 대기·거부) 목록에서 영구 삭제 (관리자 전용).
+    관리 중(active) PC는 이 기능으로 지우지 않는다 → PC 상세의 [PC 삭제] 사용.
+    에이전트가 아직 실행 중인 PC는 다음 등록 요청 때 승인 대기로 다시 나타난다."""
+    ids = [str(x) for x in (payload.get("machine_ids") or [])][:5000]
+    if not ids:
+        raise HTTPException(status_code=400, detail="삭제할 PC를 선택하세요.")
+    rows = db.query(Agent).filter(Agent.machine_id.in_(ids)).all()
+    targets = [a for a in rows if a.status in ("pending", "rejected")]
+    skipped = [a.hostname for a in rows if a.status not in ("pending", "rejected")]
+    now = time.time()
+    alive = [a.hostname for a in targets if now - (a.last_seen or 0) <= PENDING_ALIVE_SEC]
+    tids = [a.machine_id for a in targets]
+    if tids:
+        db.query(AgentCommand).filter(AgentCommand.machine_id.in_(tids)).delete(synchronize_session=False)
+        db.query(RegistryChange).filter(RegistryChange.machine_id.in_(tids)).delete(synchronize_session=False)
+        db.query(Notification).filter(Notification.machine_id.in_(tids)).delete(synchronize_session=False)
+    names = [a.hostname for a in targets]
+    for a in targets:
+        db.delete(a)
+    if names:
+        log_event(db, "console", f"미등록 PC 영구 삭제 {len(names)}대: {', '.join(names[:10])}"
+                                 f"{' 외' if len(names) > 10 else ''} (by {actor['username']})")
+    db.commit()
+    for mid in tids:
+        close_agent_stream(mid)
+    return {"ok": True, "deleted": len(names), "skipped_active": skipped, "still_running": alive}
+
+
+@app.delete("/api/agents/{machine_id}", dependencies=ADMIN_ONLY_DEPS)
+def delete_agent(machine_id: str, db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
     agent = _get_agent_or_404(db, machine_id)
     hostname = agent.hostname
     db.query(AgentCommand).filter(AgentCommand.machine_id == machine_id).delete()
     db.query(RegistryChange).filter(RegistryChange.machine_id == machine_id).delete()
     db.delete(agent)
-    log_event(db, "console", f"관리 대상 PC 영구 삭제 완료: {hostname} ({machine_id})")
+    log_event(db, "console", f"관리 대상 PC 영구 삭제 완료: {hostname} ({machine_id}) (by {actor['username']})")
     db.commit()
     close_agent_stream(machine_id)
     return {"ok": True}
 
 
-@app.post("/api/agents/{machine_id}/ring", dependencies=ADMIN_DEPS)
-def change_agent_ring(machine_id: str, req: RingChangeRequest, db: Session = Depends(get_db)):
+@app.post("/api/agents/{machine_id}/ring", dependencies=ADMIN_ONLY_DEPS)
+def change_agent_ring(machine_id: str, req: RingChangeRequest, db: Session = Depends(get_db),
+                      actor: dict = Depends(verify_admin)):
     agent = db.query(Agent).filter(Agent.machine_id == machine_id).first()
     if not agent:
         raise HTTPException(status_code=404, detail="대상 PC를 찾을 수 없습니다.")
     agent.ring = req.ring
-    log_event(db, "console", f"{agent.hostname} 링 변경 → {req.ring}")
+    log_event(db, "console", f"{agent.hostname} 링 변경 → {req.ring} (by {actor['username']})")
     db.commit()
     notify_agent_realtime(machine_id, "policy")
     return {"ok": True}
 
 
-@app.post("/api/policies", dependencies=ADMIN_DEPS)
-def save_policy(req: PolicySaveRequest, db: Session = Depends(get_db)):
+@app.post("/api/policies", dependencies=ADMIN_ONLY_DEPS)
+def save_policy(req: PolicySaveRequest, db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
     if len(req.items) > 1000:
         raise HTTPException(status_code=400, detail="정책 항목은 그룹당 1000개까지 등록할 수 있습니다.")
     for item in req.items:
@@ -1546,8 +1775,8 @@ def save_policy(req: PolicySaveRequest, db: Session = Depends(get_db)):
         path = str(item.get("path") or "")
         name = str(item.get("name") or "")
         op = item.get("op")
-        if (not path.upper().startswith(POLICY_ROOT) or len(path) > 512 or
-                "\x00" in path or "/" in path or not name or len(name) > 256 or "\x00" in name):
+        if (not path.upper().startswith(POLICY_ROOT) or len(path) > 512 or "/" in path or "\\\\" in path
+                or path.endswith("\\") or any(ord(ch) < 32 for ch in path + name) or not name or len(name) > 256):
             raise HTTPException(status_code=400, detail="레지스트리 경로 또는 값 이름이 허용 범위를 벗어났습니다.")
         if op == "delete":
             continue
@@ -1557,20 +1786,27 @@ def save_policy(req: PolicySaveRequest, db: Session = Depends(get_db)):
         if item["type"] == "DWORD":
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 4294967295:
                 raise HTTPException(status_code=400, detail="DWORD 값은 0~4294967295 범위의 정수여야 합니다.")
-        elif not isinstance(value, str) or len(value) > 4096:
-            raise HTTPException(status_code=400, detail="문자열 레지스트리 값은 4096자 이내여야 합니다.")
+        elif not isinstance(value, str) or len(value) > 4096 or any(ord(ch) < 32 for ch in value):
+            raise HTTPException(status_code=400, detail="문자열 레지스트리 값은 제어 문자 없이 4096자 이내여야 합니다.")
+    risky = sorted({f"{it.get('path')}\\{it.get('name')}" for it in req.items
+                    if any(r in str(it.get("path") or "").upper() for r in RISKY_POLICY_PATHS)})
+    if risky and not req.confirm_risky:
+        raise HTTPException(status_code=409, detail={
+            "code": "RISKY_POLICY", "items": risky[:20],
+            "message": "보안 기능(백신·방화벽·저장장치 통제·이벤트 로그 등)에 영향을 주는 정책이 포함되어 있습니다. "
+                       "확인 후 다시 저장하세요."})
     pol = db.query(Policy).filter(Policy.ring == req.ring).first()
     if not pol:
         pol = Policy(ring=req.ring)
         db.add(pol)
     pol.items_json = json.dumps(req.items, ensure_ascii=False)
-    log_event(db, "console", f"{req.ring} 정책 저장 ({policy_hash(req.items)})")
+    log_event(db, "console", f"{req.ring} 정책 저장 ({policy_hash(req.items)}, {len(req.items)}개 항목) (by {actor['username']})")
     db.commit()
     notify_ring_realtime(db, req.ring, "policy")
     return {"ok": True}
 
 
-@app.post("/api/rings", dependencies=ADMIN_DEPS)
+@app.post("/api/rings", dependencies=ADMIN_ONLY_DEPS)
 def create_ring(payload: dict, db: Session = Depends(get_db)):
     ring_name = str(payload.get("ring", "")).strip()
     if not ring_name or ring_name == "*":
@@ -1588,7 +1824,7 @@ def create_ring(payload: dict, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
-@app.delete("/api/rings/{ring_name}", dependencies=ADMIN_DEPS)
+@app.delete("/api/rings/{ring_name}", dependencies=ADMIN_ONLY_DEPS)
 def delete_ring(ring_name: str, db: Session = Depends(get_db)):
     if ring_name in ("ring0", "ring1"):
         raise HTTPException(status_code=400, detail="기본 링(ring0, ring1)은 삭제할 수 없습니다.")
@@ -1602,7 +1838,7 @@ def delete_ring(ring_name: str, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
-@app.put("/api/rings/{old_ring}", dependencies=ADMIN_DEPS)
+@app.put("/api/rings/{old_ring}", dependencies=ADMIN_ONLY_DEPS)
 def rename_ring(old_ring: str, payload: dict, db: Session = Depends(get_db)):
     new_ring = str(payload.get("new_ring", "")).strip()
     if not new_ring or new_ring == "*":
@@ -1624,7 +1860,7 @@ def rename_ring(old_ring: str, payload: dict, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
-@app.post("/api/rules", dependencies=ADMIN_DEPS)
+@app.post("/api/rules", dependencies=ADMIN_ONLY_DEPS)
 def manage_kb_rule(req: RuleRequest, db: Session = Depends(get_db)):
     kb = req.kb.upper().strip()
     if not re.fullmatch(r"KB\d{5,8}", kb) or req.action not in ("block", "allow", "install", "none"):
@@ -1654,10 +1890,14 @@ VALID_COMMANDS = {"scan", "install_all", "install_kb", "hide_kb", "unhide_kb", "
 
 
 @app.post("/api/commands", dependencies=ADMIN_DEPS)
-def dispatch_commands(req: CommandRequest, db: Session = Depends(get_db)):
+def dispatch_commands(req: CommandRequest, db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
     """온라인 PC는 즉시 전달, 오프라인 PC는 대기열에 보관했다가 다음 부팅(재연결) 시 바로 적용"""
     if req.type not in VALID_COMMANDS:
         raise HTTPException(status_code=400, detail="지원하지 않는 명령 유형입니다.")
+    if req.type not in OPERATOR_COMMANDS:
+        _need_admin(actor, "원격 재부팅·종료")
+    if len(req.machine_ids) > 1000:
+        raise HTTPException(status_code=400, detail="한 번에 1000대까지 보낼 수 있습니다.")
 
     dispatched_ids, queued, duplicate = [], [], []
     for mid in req.machine_ids:
@@ -1679,7 +1919,7 @@ def dispatch_commands(req: CommandRequest, db: Session = Depends(get_db)):
         msg += f" / 다음 부팅 시 적용 {len(queued)}대: {', '.join(queued[:10])}{' 외' if len(queued) > 10 else ''}"
     if duplicate:
         msg += f" / 이미 대기 중 {len(duplicate)}대"
-    log_event(db, "console", msg)
+    log_event(db, "console", f"{msg} (by {actor['username']})")
     db.commit()
     for mid in dispatched_ids:
         notify_agent_realtime(mid, "command")
@@ -1695,6 +1935,8 @@ def set_usb_storage_policy(machine_id: str, req: UsbStoragePolicyRequest, db: Se
     mode = req.mode or ("block" if req.blocked else "allow" if req.blocked is not None else "")
     if mode not in USB_MODES:
         raise HTTPException(status_code=400, detail="정책은 allow / readonly / block 중 하나여야 합니다.")
+    if mode != "block":
+        _need_admin(actor, "저장장치 허용·읽기 전용·임시 허용")
     before = effective_usb_mode(agent)
     minutes = int(req.minutes or 0)
     if minutes and mode != "allow":
@@ -1716,18 +1958,114 @@ def set_usb_storage_policy(machine_id: str, req: UsbStoragePolicyRequest, db: Se
     return {"ok": True, "mode": mode, "blocked": mode == "block", "temp_until": agent.usb_temp_until}
 
 
+@app.get("/api/security/status", dependencies=ADMIN_DEPS)
+def security_status(request: Request, db: Session = Depends(get_db)):
+    """설정 화면의 '보안 상태' 카드: 통신·접근 제한·등록 보호·키 정보"""
+    from . import tls as tls_mod
+
+    agents = db.query(Agent.agent_ver).filter(Agent.status == "active").all()
+    old = sum(1 for (v,) in agents if _ver_tuple(v) < (1, 2, 0))
+    key_path = packages.SIGNING_KEY_FILE
+    return {
+        "tls": bool(SERVER_CONFIG.get("tls")),
+        "request_scheme": request.url.scheme,
+        "tls_fingerprint": tls_mod.fingerprint() if SERVER_CONFIG.get("tls") else "",
+        "host": SERVER_CONFIG["host"],
+        "admin_allowed_ips": SERVER_CONFIG.get("admin_allowed_ips", []),
+        "cors_origins": SERVER_CONFIG.get("cors_origins", []),
+        "enrollment_key_set": bool(SERVER_CONFIG.get("enrollment_key")),
+        "max_pending": SERVER_CONFIG.get("max_pending"),
+        "register_per_min": SERVER_CONFIG.get("register_per_min"),
+        "require_signed_packages": SERVER_CONFIG.get("require_signed_packages"),
+        "default_usb_mode": SERVER_CONFIG.get("default_usb_mode"),
+        "security_log_mb": SERVER_CONFIG.get("security_log_mb", 128),
+        "signing_fingerprint": packages.signing_fingerprint(),
+        "signing_key_created": os.path.getmtime(key_path) if os.path.exists(key_path) else None,
+        "agents_total": len(agents), "agents_legacy": old,
+        "retention_days": RETENTION_DAYS, "update_retention_days": UPDATE_RETENTION_DAYS,
+    }
+
+
+def _ver_tuple(v: str) -> tuple:
+    try:
+        return tuple(int(x) for x in str(v or "0").split(".")[:3])
+    except ValueError:
+        return (0,)
+
+
+@app.put("/api/security/settings", dependencies=ADMIN_ONLY_DEPS)
+def update_security_settings(payload: dict, request: Request, db: Session = Depends(get_db),
+                             actor: dict = Depends(verify_admin)):
+    """관리자 전용: 보안 설정 저장 (tls 는 서버 재시작 후 적용)"""
+    allowed = {"tls", "admin_allowed_ips", "enrollment_key", "max_pending", "register_per_min",
+               "require_signed_packages", "default_usb_mode", "security_log_mb"}
+    changes = {k: v for k, v in (payload or {}).items() if k in allowed}
+    if "admin_allowed_ips" in changes:
+        ips = changes["admin_allowed_ips"] or []
+        me = client_ip(request)
+        import ipaddress as _ip
+        try:
+            ok_me = not ips or _ip.ip_address(me).is_loopback or any(
+                _ip.ip_address(me) in _ip.ip_network(str(n).strip(), strict=False) for n in ips)
+        except ValueError:
+            ok_me = False
+        if not ok_me:
+            raise HTTPException(status_code=400, detail=f"현재 접속한 IP({me})가 허용 목록에 없어 저장하면 접속이 끊깁니다.")
+    if "security_log_mb" in changes:
+        from .settings import SECURITY_LOG_CHOICES
+        if changes["security_log_mb"] not in SECURITY_LOG_CHOICES:
+            raise HTTPException(status_code=400, detail="보안 로그 크기는 0(관리 안 함)·128·256·512·1024·2048·4096MB 중 하나여야 합니다.")
+    if changes.get("tls") is True:
+        agents = db.query(Agent.agent_ver).filter(Agent.status == "active").all()
+        old = [v for (v,) in agents if _ver_tuple(v) < (1, 2, 0)]
+        if old and not payload.get("force"):
+            raise HTTPException(status_code=409, detail=f"에이전트 1.2.0 미만 PC {len(old)}대는 HTTPS 전환 후 연결이 끊깁니다. "
+                                                        "먼저 에이전트를 업데이트하세요.")
+    from .settings import save_server_config
+
+    valid = save_server_config(changes)
+    shown = {k: ("(설정됨)" if k == "enrollment_key" and v else v) for k, v in changes.items()}
+    log_event(db, "console", f"보안 설정 변경 {shown} (by {actor['username']})")
+    db.commit()
+    if "security_log_mb" in changes:  # 켜져 있는 PC에 바로 반영 (다음 체크인 응답에 서명되어 전달)
+        notify_ring_realtime(db, "*", "policy")
+    return {"ok": True, "restart_required": "tls" in changes and bool(changes["tls"]) != bool(SERVER_CONFIG.get("tls")),
+            "config": {k: v for k, v in valid.items() if k != "enrollment_key"}}
+
+
+def _mask_user(v: str) -> str:
+    v = str(v or "")
+    dom, _, name = v.rpartition("\\")
+    shown = name[:2] + "*" * max(1, len(name) - 2) if name else ""
+    return f"{dom}\\{shown}" if dom else shown
+
+
 @app.get("/api/endpoint-logs", dependencies=ADMIN_DEPS)
-def list_endpoint_logs(category: str = "", machine_id: str = "", limit: int = 500, db: Session = Depends(get_db)):
+def list_endpoint_logs(category: str = "", machine_id: str = "", limit: int = 500, since: float = 0,
+                       until: float = 0, db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
     q = db.query(EndpointLog)
     if category in ENDPOINT_CATEGORIES:
         q = q.filter(EndpointLog.category == category)
     if machine_id:
         q = q.filter(EndpointLog.machine_id == machine_id)
-    rows = q.order_by(EndpointLog.occurred_at.desc()).limit(max(1, min(limit, 2000))).all()
-    return {"rows": [{"id": r.id, "machine_id": r.machine_id, "hostname": r.hostname,
-                       "category": r.category, "event": r.event,
-                       "details": json.loads(r.details_json or "{}"), "ts": r.occurred_at} for r in rows],
-            "retention_days": 30}
+    if since:
+        q = q.filter(EndpointLog.occurred_at >= since)
+    if until:
+        q = q.filter(EndpointLog.occurred_at < until)
+    rows = q.order_by(EndpointLog.occurred_at.desc()).limit(max(1, min(limit, 5000))).all()
+    is_admin = actor.get("role") == "admin"
+    out = []
+    for r in rows:
+        d = json.loads(r.details_json or "{}")
+        if not is_admin and d.get("user"):
+            d["user"] = _mask_user(d["user"])  # 운영자에게는 사용자 계정명을 가려서 표시 (개인정보 최소화)
+        out.append({"id": r.id, "machine_id": r.machine_id, "hostname": r.hostname, "category": r.category,
+                    "event": r.event, "details": d, "ts": r.occurred_at})
+    return {"rows": out, "retention_days": RETENTION_DAYS, "masked": not is_admin, "can_export": is_admin,
+            # 기록 종류별 최대 지연 (화면 안내용)
+            "latency": {"network": "변경 즉시 (알림 등록 실패 시 최대 15초)",
+                        "removable_storage": "연결 즉시 (알림 등록 실패 시 최대 15초)",
+                        "file_transfer": "최대 약 75초 (15초마다 수집 · 1분 단위 묶음)"}}
 
 
 @app.get("/api/device-security/summary", dependencies=ADMIN_DEPS)

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { X, Download, EyeOff, Eye, ShieldOff, RefreshCw, Trash2, History, Undo2, Wrench, Clock, Package } from 'lucide-react';
 import { Agent, AgentDetail, QueuedCommand, RegistryChange } from '../types';
+import { useConsole } from '../context/ConsoleContext';
 import { apiFetch, errorMessage } from '../api';
 import { DeploymentBadge } from './programs/DeploymentBadge';
 import { modeClass, modeLabel } from '../utils/deviceSecurity';
@@ -45,6 +46,8 @@ function fmtTs(ts?: number | null) {
 }
 
 export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
+  const { role } = useConsole();
+  const isAdmin = role === 'admin';
   const [detail, setDetail] = useState<AgentDetail | null>(null);
   const [detailError, setDetailError] = useState('');
   const [historyRequested, setHistoryRequested] = useState<'idle' | 'queued' | 'offline'>('idle');
@@ -182,7 +185,9 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
             </div>
           </div>
           <div>
-            <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>인증 토큰</span>
+            <span style={{ color: 'var(--text-muted)', fontSize: 11 }} title="토큰 원문 대신 SHA-256 지문만 표시합니다. PC의 에이전트 앱 [서버 연결 관리]의 값과 대조하세요.">
+              토큰 지문
+            </span>
             <div className="mono" style={{ color: 'var(--accent-text)', marginTop: 3, fontWeight: 600 }}>
               {agent.token_preview}
             </div>
@@ -198,7 +203,7 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
             <div style={{ marginTop: 3 }}>
               <span className={`badge ${modeClass(agent.usb_mode)}`}>{modeLabel(agent.usb_mode)}</span>
               <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--text-muted)' }}>
-                {agent.usb_mode_applied === agent.usb_mode ? 'PC 적용 확인' : '적용 대기'}
+                {agent.usb_apply_msg ? `적용 실패: ${agent.usb_apply_msg.slice(0, 50)}` : agent.usb_mode_applied === agent.usb_mode ? 'PC 적용 확인' : '적용 대기'}
                 {agent.usb_temp_until ? ` · 임시 허용 ~ ${new Date(agent.usb_temp_until * 1000).toLocaleString('ko-KR')}` : ''}
               </span>
             </div>
@@ -231,14 +236,20 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
           <button onClick={() => sendCmd('install_all')} className="btn btn-emerald">
             <Download size={13} /> 대기 전체 설치
           </button>
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
-            <button onClick={revokeToken} className="btn btn-amber">
-              <ShieldOff size={13} /> 토큰 폐기
-            </button>
-            <button onClick={deleteAgent} className="btn btn-rose">
-              <Trash2 size={13} /> PC 삭제
-            </button>
-          </div>
+          {isAdmin ? (
+            <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+              <button onClick={revokeToken} className="btn btn-amber">
+                <ShieldOff size={13} /> 토큰 폐기
+              </button>
+              <button onClick={deleteAgent} className="btn btn-rose">
+                <Trash2 size={13} /> PC 삭제
+              </button>
+            </div>
+          ) : (
+            <span className="admin-only-note" style={{ marginLeft: 'auto', alignSelf: 'center' }}>
+              토큰 폐기 · PC 삭제 · 롤백은 관리자 전용
+            </span>
+          )}
         </div>
         {!online && (
           <div style={{ fontSize: 12, color: '#f59e0b' }}>
@@ -442,7 +453,7 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
                       <button
                         className="btn btn-amber"
                         style={{ padding: '5px 10px', fontSize: 11.5 }}
-                        disabled={c.rollback_state === 'requested'}
+                        disabled={c.rollback_state === 'requested' || !isAdmin}
                         title={
                           online
                             ? `${registryLabel(c.name)} 변경 전 값으로 되돌리기`

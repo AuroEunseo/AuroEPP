@@ -5,7 +5,7 @@ import { useConsole } from '../context/ConsoleContext';
 
 /** 3-2. Windows 업데이트 규칙 (KB 차단·허용 규칙 + 업데이트 카탈로그) */
 export const KbRulesPage: React.FC = () => {
-  const { state, fetchState, showToast } = useConsole();
+  const { state, fetchState, showToast, role } = useConsole();
 
   // KB 규칙 입력 상태
   const [kbInput, setKbInput] = useState('');
@@ -14,6 +14,7 @@ export const KbRulesPage: React.FC = () => {
   const addGlobalRule = async (action: 'block' | 'allow' | 'none', targetKb?: string) => {
     const kb = (targetKb || kbInput).trim().toUpperCase();
     if (!/^KB\d{5,8}$/.test(kb)) return alert('KB 번호 형식이 올바르지 않습니다 (예: KB5050009)');
+    if (role !== 'admin') return alert('KB 규칙 변경은 관리자 전용입니다.');
     await apiFetch('/rules', { kb, ring: ruleScope, action });
     if (!targetKb) setKbInput('');
     fetchState();

@@ -20,6 +20,7 @@ from config import DATA_DIR, load_server_url
 from identity import wait_for_approval, get_os_info, get_or_create_identity
 from task_status import TaskBoard
 import pkg_engine
+import transport
 import endpoint_telemetry
 import dlp_audit
 from wua_engine import (
@@ -31,7 +32,7 @@ from wua_engine import (
     enforce_updates,
 )
 
-AGENT_VER = "1.1.0"  # electron-agent/package.json 의 version 과 맞춰 관리
+AGENT_VER = "1.2.0"  # electron-agent/package.json 의 version 과 맞춰 관리
 CHECKIN_INTERVAL = 20
 # Windows Update 검색은 무거운 작업(CPU·네트워크)이라 주기적으로 하지 않는다.
 # 검색 시점: ① 콘솔이 요청할 때(콘솔 첫 접속 시 자동 1회, [업데이트 다시 검색] 버튼, PC별 [즉시 스캔])
@@ -41,7 +42,11 @@ REPORT_HISTORY_MAX = 500      # 업데이트 조회 시 최근 이력을 서버�
 FULL_HISTORY_MAX = 500        # 상세 조회 요청 시 보고하는 최대 이력 건수
 REG_HISTORY_FILE = os.path.join(DATA_DIR, "registry_history.json")
 CMD_SEEN_FILE = os.path.join(DATA_DIR, "cmd_seen.json")  # 이미 실행한 명령 ID (재전달 시 중복 실행 방지)
-STATUS_FILE = os.path.join(DATA_DIR, "agent_status.json")  # 에이전트 앱 표시용 상태
+# 에이전트 앱(트레이) 표시용 상태: 표준 사용자도 읽을 수 있는 공개 폴더에 기록 (토큰 등 비밀값은 넣지 않음)
+PUBLIC_DIR = os.path.join(DATA_DIR, "public")
+STATUS_FILE = os.path.join(PUBLIC_DIR, "agent_status.json")
+ENDPOINT_QUEUE_FILE = os.path.join(DATA_DIR, "endpoint_queue.json")  # 미전송 장치·파일 기록 (재시작·재부팅 대비)
+ENDPOINT_QUEUE_MAX = 5000
 GUARD_INTERVAL = 6 * 3600   # KB 차단 규칙 재확인 주기 (새로 나타난 업데이트도 숨김)
 POLICY_RETRY_SEC = 600       # 레지스트리 정책 적용 실패 시 재시도 간격
 FILE_AUDIT_INTERVAL = 15     # 파일 반출 기록 수집 주기
@@ -111,7 +116,9 @@ class AgentWorker:
         self.ident: dict | None = None
         self.software_dirty = True  # 설치 프로그램 목록을 다음 체크인 때 보고할지
         self.pending_progress: list[dict] = []  # 전송 실패한 배포 결과 (다음 체크인 전에 재전송)
-        self.pending_endpoint_events: list[dict] = []
+        self.pending_endpoint_events: list[dict] = self._load_endpoint_queue()
+        self.queue_overflow = 0  # 대기열 상한을 넘어 버린 기록 수 (콘솔에 보고)
+        self.control_fail_msg = ""
         self.storage_mode: str | None = None  # 마지막으로 적용에 성공한 저장장치 정책 (allow/readonly/block)
         self.seen_cmds: list[str] = self._load_seen_cmds()
         self.pending_acks: list[str] = []
@@ -347,10 +354,40 @@ class AgentWorker:
                 with self.lock:
                     self.cmd_results.append({"type": "usb_storage_policy", "ok": False, "mode": mode,
                                              "out": r["message"][:250]})
+        self._push_endpoint_events(events)
+        self.sync_once()
+
+    def _load_endpoint_queue(self) -> list[dict]:
+        try:
+            with open(ENDPOINT_QUEUE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            rows = [x for x in data if isinstance(x, dict) and x.get("uid")] if isinstance(data, list) else []
+            if rows:
+                log.info("미전송 장치·파일 기록 %d건을 이어서 전송합니다", len(rows))
+            return rows[-ENDPOINT_QUEUE_MAX:]
+        except (OSError, ValueError):
+            return []
+
+    def _save_endpoint_queue_locked(self):
+        try:
+            tmp = ENDPOINT_QUEUE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.pending_endpoint_events, f, ensure_ascii=False)
+            os.replace(tmp, ENDPOINT_QUEUE_FILE)
+        except OSError as e:
+            log.warning("장치 기록 대기열 저장 실패: %s", e)
+
+    def _push_endpoint_events(self, events: list[dict]):
+        """기록을 디스크 대기열에 먼저 저장한다 (서버가 받았다고 확인한 뒤에만 지움)"""
+        if not events:
+            return
         with self.lock:
             self.pending_endpoint_events.extend(events)
-            self.pending_endpoint_events = self.pending_endpoint_events[-1000:]
-        self.sync_once()
+            over = len(self.pending_endpoint_events) - ENDPOINT_QUEUE_MAX
+            if over > 0:
+                self.pending_endpoint_events = self.pending_endpoint_events[over:]
+                self.queue_overflow += over
+            self._save_endpoint_queue_locked()
 
     def _file_audit_loop(self):
         """이동식 저장장치 파일 반출(쓰기·삭제) 기록 수집"""
@@ -358,14 +395,20 @@ class AgentWorker:
         if msg:
             with self.lock:
                 self.cmd_results.append({"type": "dlp_audit", "ok": ok, "out": msg[:250]})
+        self._apply_security_log_size(pkg_engine.load_control_state().get("security_log_mb",
+                                                                          dlp_audit.SECURITY_LOG_DEFAULT_MB))
         while not self.stop_event.is_set():
             if self.stop_event.wait(FILE_AUDIT_INTERVAL):
                 break
-            events = dlp_audit.collect_file_events(endpoint_telemetry.current_storage_snapshot())
-            if events:
+            batch = dlp_audit.collect_file_batch(endpoint_telemetry.current_storage_snapshot())
+            # 기록을 디스크 대기열에 저장한 다음에 읽은 위치(bookmark)를 넘긴다 → 중간에 꺼져도 유실 없음
+            self._push_endpoint_events(batch["events"])
+            if batch.get("bookmark") is not None:
+                dlp_audit.commit_bookmark(batch["bookmark"])
+            for w in batch.get("warnings", []):
                 with self.lock:
-                    self.pending_endpoint_events.extend(events)
-                    self.pending_endpoint_events = self.pending_endpoint_events[-1000:]
+                    self.cmd_results.append({"type": "dlp_audit", "ok": False, "out": w[:250]})
+            if batch["events"] or batch.get("warnings"):
                 self.sync_once()
 
     def _apply_storage_mode(self, mode: str):
@@ -387,9 +430,64 @@ class AgentWorker:
             {"mode": mode, "ts": time.time(), "msg": r["message"]}
         self._write_status(storage_mode=mode, storage_ok=r["ok"])
 
+    def _apply_security_log_size(self, mb):
+        """콘솔 설정의 보안 로그 최대 크기 적용 (작을 때만 늘림). 같은 실패는 한 번만 보고"""
+        try:
+            mb = int(mb)
+        except (TypeError, ValueError):
+            return
+        ok, msg = dlp_audit.ensure_security_log_size(mb)
+        self._seclog_applied = mb
+        if ok is None or (ok is False and msg == getattr(self, "_seclog_msg", "")):
+            return
+        self._seclog_msg = msg
+        with self.lock:
+            self.cmd_results.append({"type": "security_log", "ok": bool(ok), "out": msg[:250]})
+        self.wake_event.set()
+
+    def _conn_status(self, ok: bool, err: str):
+        cur = (ok, err[:200], self.server_url.split(":", 1)[0])
+        if getattr(self, "_last_conn", None) != cur:
+            self._last_conn = cur
+            self._write_status(server_ok=ok, server_error=cur[1], scheme=cur[2])
+
+    def _remember_storage(self, mode: str, temp_until, temp_prev: str):
+        """서명 확인된 저장장치 정책을 보관 → 서버와 연결되지 않아도(재부팅 포함) 같은 정책을 유지"""
+        if mode not in ("allow", "readonly", "block"):
+            return
+        st = pkg_engine.load_control_state().get("usb") or {}
+        new = {"mode": mode, "temp_until": temp_until, "temp_prev": temp_prev if temp_until else ""}
+        if st != new:
+            pkg_engine.save_control_state(usb=new)
+
+    def _check_storage_expiry(self):
+        st = pkg_engine.load_control_state()
+        usb = st.get("usb") or {}
+        until = usb.get("temp_until")
+        if not until or usb.get("mode") != "allow":
+            return
+        server_now = time.time() + float(st.get("clock_offset") or 0)  # 서버 시계 기준으로 비교
+        if server_now < float(until):
+            return
+        prev = usb.get("temp_prev") if usb.get("temp_prev") in ("readonly", "block") else "block"
+        log.info("저장장치 임시 허용 기간 종료 → '%s' 정책으로 복귀 (서버 연결 여부와 무관)", prev)
+        pkg_engine.save_control_state(usb={"mode": prev, "temp_until": None, "temp_prev": ""})
+        self._apply_storage_mode(prev)
+        tid = self.tasks.start("security", "저장장치 임시 허용 종료")
+        self.tasks.finish(tid, True, "허용 기간이 끝나 회사 보안 정책으로 돌아갔습니다.")
+
+    def _restore_storage_on_start(self):
+        """서비스 시작 시 마지막으로 받은 정책을 먼저 적용 (서버가 꺼져 있어도 통제 유지)"""
+        usb = pkg_engine.load_control_state().get("usb") or {}
+        if usb.get("mode") in ("readonly", "block"):
+            log.info("마지막 저장장치 정책 '%s' 을(를) 시작 시 다시 적용", usb["mode"])
+            self._apply_storage_mode(usb["mode"])
+        self._check_storage_expiry()
+
     def _write_status(self, **kv):
         """에이전트 앱이 읽는 상태 파일 (저장장치 정책 등)"""
         try:
+            os.makedirs(PUBLIC_DIR, exist_ok=True)
             try:
                 with open(STATUS_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -461,7 +559,7 @@ class AgentWorker:
                 headers={"Content-Type": "application/json", "X-Machine-ID": ident["machine_id"],
                          "X-Agent-Token": ident["agent_token"]},
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with transport.urlopen(req, timeout=10) as resp:
                 resp.read()
             return True
         except Exception:
@@ -625,6 +723,7 @@ class AgentWorker:
         endpoint_telemetry.start_event_monitor(self.stop_event, self._queue_endpoint_events)
         if sys.platform == "win32":
             threading.Thread(target=self._file_audit_loop, name="AuroEPP-FileAudit", daemon=True).start()
+        self._restore_storage_on_start()
         hw_specs = self.get_hardware_specs()
         log.info("에이전트 시작 (버전 %s, 서버 %s, 부팅 시각 %s)", AGENT_VER, load_server_url(),
                  time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(get_boot_ts() or 0)))
@@ -652,6 +751,11 @@ class AgentWorker:
                     if self.pending_report:
                         report_payload = self.pending_report
                         self.pending_report = None
+                    if self.queue_overflow:
+                        self.cmd_results.append({"type": "endpoint_queue", "ok": False,
+                                                 "out": f"서버와 오래 연결되지 않아 장치·파일 기록 대기열(최대 {ENDPOINT_QUEUE_MAX}건)을 "
+                                                        f"넘은 오래된 기록 {self.queue_overflow}건을 버렸습니다."})
+                        self.queue_overflow = 0
                     if self.cmd_results:
                         results_payload = list(self.cmd_results)
                         self.cmd_results.clear()
@@ -671,6 +775,8 @@ class AgentWorker:
                 if report_payload:
                     hotfix = report_payload["hotfix"]
 
+                # 임시 허용 기간이 끝났으면 서버와 연결되지 않아도 이전 정책으로 되돌린다
+                self._check_storage_expiry()
                 # 서버 주소는 매 체크인마다 agent_config.json(단일 설정 지점)에서 다시 읽는다
                 self.server_url = load_server_url()
                 os_name, os_build = get_os_info()
@@ -715,7 +821,7 @@ class AgentWorker:
                             "X-Agent-Token": ident["agent_token"],
                         },
                     )
-                    with urllib.request.urlopen(req, timeout=15) as resp:
+                    with transport.urlopen(req, timeout=15) as resp:
                         res = json.loads(resp.read().decode("utf-8"))
                     if self.first_checkin or fail_count:
                         log.info("체크인 성공%s (대기 명령 %d건 수신)",
@@ -723,12 +829,33 @@ class AgentWorker:
                                  len(res.get("commands", [])))
                     self.first_checkin = False
                     fail_count = 0
+                    self._conn_status(True, "")
 
-                    self.global_rules = res.get("rules", [])
                     if software_payload is not None:
                         self.software_dirty = False
                     # 서버 서명 공개키 고정 (명령 처리 전에 먼저)
                     pkg_engine.pin_pubkey(res.get("signing_pubkey", ""))
+                    # 정책·규칙·저장장치·명령은 서버 서명이 맞을 때만 적용 (서버 1.2 이상)
+                    try:
+                        ctl = pkg_engine.verify_control(res, ident["machine_id"])
+                        self.control_fail_msg = ""
+                    except pkg_engine.PackageError as e:
+                        ctl = None
+                        if str(e) != self.control_fail_msg:  # 같은 실패는 한 번만 보고
+                            self.control_fail_msg = str(e)
+                            log.warning("체크인 응답 거부: %s", e)
+                            with self.lock:
+                                self.cmd_results.append({"type": "control_signature", "ok": False, "out": str(e)[:250]})
+                            self.wake_event.set()
+                        self._write_status(control_ok=False, control_error=str(e)[:200])
+                        res = {"commands": [], "policy": {}, "rules": self.global_rules,
+                               "rules_hash": seen_rules_hash, "_rejected": True}
+                    if ctl is not None:
+                        res = dict(res, policy=ctl.get("policy") or {}, rules=ctl.get("rules") or [],
+                                   rules_hash=ctl.get("rules_hash"), commands=ctl.get("commands") or [],
+                                   usb_mode=(ctl.get("usb") or {}).get("mode"), _usb=ctl.get("usb") or {},
+                                   _seclog=ctl.get("security_log_mb"))
+                        self._write_status(control_ok=True, control_error="")
 
                     # 전송 성공한 레지스트리 변경 기록은 대기 목록에서 제거
                     if reg_payload:
@@ -740,18 +867,29 @@ class AgentWorker:
                         self._mark_reg_changes_sent(sent)
 
                     if endpoint_payload:
-                        sent_ids = {id(x) for x in endpoint_payload}
+                        # 서버가 응답(=저장 완료)한 기록만 대기열에서 지운다 (같은 uid 재전송은 서버가 무시)
+                        sent_uids = {x.get("uid") for x in endpoint_payload}
                         with self.lock:
                             self.pending_endpoint_events = [x for x in self.pending_endpoint_events
-                                                            if id(x) not in sent_ids]
+                                                            if x.get("uid") not in sent_uids]
+                            self._save_endpoint_queue_locked()
                     if ack_payload:
                         with self.lock:
                             self.pending_acks = [c for c in self.pending_acks if c not in set(ack_payload)]
 
-                    # 저장장치 정책 (허용 / 읽기 전용 / 차단) — 이전 서버는 차단 여부만 보냄
-                    desired_mode = res.get("usb_mode") or ("block" if res.get("usb_storage_blocked") else "allow")
-                    if desired_mode != self.storage_mode:
-                        self._apply_storage_mode(desired_mode)
+                    if not res.get("_rejected"):
+                        self.global_rules = res.get("rules", [])
+                        # 저장장치 정책 (허용 / 읽기 전용 / 차단) — 이전 서버는 차단 여부만 보냄
+                        desired_mode = res.get("usb_mode") or ("block" if res.get("usb_storage_blocked") else "allow")
+                        usb = res.get("_usb") or {}
+                        seclog = res.get("_seclog")
+                        if seclog is not None and seclog != getattr(self, "_seclog_applied", None):
+                            pkg_engine.save_control_state(security_log_mb=seclog)
+                            if sys.platform == "win32":
+                                threading.Thread(target=self._apply_security_log_size, args=(seclog,), daemon=True).start()
+                        self._remember_storage(desired_mode, usb.get("temp_until"), usb.get("temp_prev") or "")
+                        if desired_mode != self.storage_mode:
+                            self._apply_storage_mode(desired_mode)
 
                     # 서버 명령 처리 (같은 명령이 다시 와도 한 번만 실행하고 수신 확인만 다시 보냄)
                     for cmd in res.get("commands", []):
@@ -819,6 +957,7 @@ class AgentWorker:
                     log.warning("체크인 실패: HTTP %s (%d회째)", e.code, fail_count)
                 except Exception as e:
                     self._restore_unsent(report_payload, results_payload)
+                    self._conn_status(False, str(getattr(e, "reason", e)))
                     fail_count += 1
                     if fail_count in (1, 3) or fail_count % 30 == 0:
                         log.warning("체크인 실패: %s (%d회째)", e, fail_count)

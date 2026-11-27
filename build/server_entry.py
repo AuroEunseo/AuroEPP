@@ -22,5 +22,11 @@ from app.main import app  # noqa: E402
 from app.settings import SERVER_CONFIG  # noqa: E402
 
 if __name__ == "__main__":
-    # 주소/포트는 server_config.json 한 곳에서만 지정 (host: 0.0.0.0 또는 127.0.0.1)
-    uvicorn.run(app, host=SERVER_CONFIG["host"], port=SERVER_CONFIG["port"], log_level="warning")
+    # 주소/포트/HTTPS 는 server_config.json 한 곳에서만 지정 (host: 0.0.0.0 또는 127.0.0.1)
+    opts = {}
+    if SERVER_CONFIG.get("tls"):
+        from app.tls import ensure_certificate  # noqa: E402
+
+        cert, key = ensure_certificate()
+        opts = {"ssl_certfile": cert, "ssl_keyfile": key}
+    uvicorn.run(app, host=SERVER_CONFIG["host"], port=SERVER_CONFIG["port"], log_level="warning", **opts)

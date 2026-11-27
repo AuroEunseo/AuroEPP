@@ -27,6 +27,7 @@ from worker import AgentWorker
 
 from agent_log import get_logger
 from config import DATA_DIR, load_server_url  # 서버 주소 단일 설정 지점 (agent_config.json)
+import transport
 
 log = get_logger()
 SERVICE_NAME = "AuroraUpdateAgent"
@@ -86,7 +87,7 @@ class RealtimeAgentRunner:
             )
             try:
                 # 서버는 20초마다 keepalive를 보내므로 60초 무응답 시 끊긴 것으로 판단
-                with urllib.request.urlopen(req, timeout=60) as resp:
+                with transport.urlopen(req, timeout=60) as resp:
                     if backoff > 3.0:
                         log.info("실시간 알림 채널 재연결")
                     backoff = 3.0

@@ -10,4 +10,7 @@ contextBridge.exposeInMainWorld('agentApi', {
   catalogList: () => ipcRenderer.invoke('catalog-list'),
   catalogIcon: (id, rev) => ipcRenderer.invoke('catalog-icon', { id, rev }),
   catalogRequest: (id) => ipcRenderer.invoke('catalog-request', { id }),
+  copyFingerprint: () => ipcRenderer.invoke('copy-fingerprint'),
+  repinServer: () => ipcRenderer.invoke('repin-server'),
+  relaunchAdmin: () => ipcRenderer.invoke('relaunch-admin'),
 });

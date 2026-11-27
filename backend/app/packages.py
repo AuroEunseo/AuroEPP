@@ -29,15 +29,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
+from . import filecheck
 from .database import BASE_DIR, get_db
 from .keystore import load_or_create
 from .models import Agent, AgentCommand, PackageDeployment, SoftwarePackage
 from .schemas import (DeployRequest, PackageCreateRequest, PackageUpdateRequest, ProgressReport, RejectRequest,
                       SelfInstallRequest)
 from .security import require_admin_role, require_ready, verify_admin, verify_agent
-from .settings import DEPLOY_KEEP_DAYS, PACKAGE_MAX_BYTES
+from .settings import DEPLOY_KEEP_DAYS, PACKAGE_MAX_BYTES, SERVER_CONFIG
 
 PACKAGE_DIR = os.path.join(BASE_DIR, "packages")
 UPLOAD_DIR = os.path.join(PACKAGE_DIR, "_uploads")
@@ -88,6 +90,11 @@ def _private_key() -> Ed25519PrivateKey:
 def public_key_b64() -> str:
     pub = _private_key().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     return base64.b64encode(pub).decode("ascii")
+
+
+def signing_fingerprint() -> str:
+    """서명 공개키 SHA-256 (콘솔·에이전트에서 같은 값으로 대조)"""
+    return hashlib.sha256(base64.b64decode(public_key_b64())).hexdigest()
 
 
 def sign_payload(data: dict) -> dict:
@@ -162,11 +169,32 @@ async def upload_package_file(
     if size == 0:
         os.remove(path)
         raise HTTPException(status_code=400, detail="빈 파일입니다.")
-    info = {"path": path, "filename": filename, "size": size, "sha256": h.hexdigest(), "kind": ALLOWED_EXT[ext],
-            "created": time.time()}
+    kind = ALLOWED_EXT[ext]
+    problem = filecheck.check_format(path, kind)
+    sig_status, signer, av = "", "", ""
+    if not problem:
+        sig_status, signer = await run_in_threadpool(filecheck.check_signature, path)
+        if SERVER_CONFIG.get("require_signed_packages") and sig_status != "valid":
+            problem = (f"코드 서명이 유효한 설치 파일만 등록할 수 있습니다 (현재: {filecheck.SIG_LABEL.get(sig_status)}). "
+                       "설정 › 보안 설정에서 변경할 수 있습니다.")
+    if not problem:
+        av = await run_in_threadpool(filecheck.scan_malware, path)
+        if av == "detected":
+            problem = "Microsoft Defender 가 악성 코드를 탐지해 등록하지 않았습니다."
+    if problem:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        _main().log_event_safe("console", f"설치 파일 업로드 거부: {filename} — {problem}")
+        raise HTTPException(status_code=400, detail=problem)
+    info = {"path": path, "filename": filename, "size": size, "sha256": h.hexdigest(), "kind": kind,
+            "created": time.time(), "sig_status": sig_status, "sig_signer": signer, "av_status": av}
     with _upload_lock:
         _uploads[uid] = info
-    return {"upload_id": uid, "filename": filename, "size": size, "sha256": info["sha256"], "kind": info["kind"]}
+    return {"upload_id": uid, "filename": filename, "size": size, "sha256": info["sha256"], "kind": info["kind"],
+            "sig_status": sig_status, "sig_label": filecheck.SIG_LABEL.get(sig_status, ""), "sig_signer": signer,
+            "av_status": av}
 
 
 # ==========================================================
@@ -197,6 +225,8 @@ def _serialize_pkg(p: SoftwarePackage, agents: list[Agent] | None = None) -> dic
         "notes": p.notes, "created_by": p.created_by, "created_at": p.created_at, "updated_at": p.updated_at,
         "description": p.description or "", "self_service": bool(p.self_service), "self_approval": bool(p.self_approval),
         "has_icon": bool(p.icon_type), "icon_rev": p.icon_rev or 0,
+        "sig_status": p.sig_status or "", "sig_label": filecheck.SIG_LABEL.get(p.sig_status or "", ""),
+        "sig_signer": p.sig_signer or "", "av_status": p.av_status or "",
     }
     if agents is not None:
         latest = _latest_deployments(p)
@@ -250,6 +280,11 @@ def _validate_meta(req) -> None:
         raise HTTPException(status_code=400, detail="프로그램 이름을 입력하세요.")
     if not 1 <= int(req.timeout_min) <= 240:
         raise HTTPException(status_code=400, detail="설치 제한 시간은 1~240분 사이로 입력하세요.")
+    for label, v in (("설치 옵션", req.install_args), ("삭제 명령", req.uninstall_cmd)):
+        if any(ord(ch) < 32 for ch in (v or "")):
+            raise HTTPException(status_code=400, detail=f"{label}에 줄바꿈·제어 문자를 넣을 수 없습니다.")
+        if (v or "").count('"') % 2:
+            raise HTTPException(status_code=400, detail=f"{label}의 따옴표(\")가 짝이 맞지 않습니다.")
 
 
 @router.post("/api/packages", dependencies=[Depends(require_ready)])
@@ -276,6 +311,7 @@ def create_package(req: PackageCreateRequest, db: Session = Depends(get_db),
         detect_name=(req.detect_name.strip() or req.name.strip())[:256], timeout_min=int(req.timeout_min),
         notes=req.notes[:2000], description=req.description.strip()[:500], self_service=bool(req.self_service),
         self_approval=bool(req.self_approval), created_by=actor["username"], created_at=now, updated_at=now,
+        sig_status=up.get("sig_status", ""), sig_signer=up.get("sig_signer", ""), av_status=up.get("av_status", ""),
     )
     db.add(p)
     _main().log_event(db, "console", f"프로그램 등록: {p.name} {p.version} ({p.filename}, {p.size:,} bytes) by {actor['username']}")
@@ -668,7 +704,7 @@ def agent_self_request(pid: int, req: SelfInstallRequest, agent: Agent = Depends
     name = f"{p.name} {p.version}".strip()
     if p.self_approval:
         dep.message = "관리자 승인을 기다리는 중"
-        m.notify_console(db, "warn", "deploy", f"셀프 설치 승인 요청: {agent.hostname}",
+        m.notify_console_merge(db, "warn", "deploy", f"셀프 설치 승인 요청: {agent.hostname}",
                          f"{name} — {user or '사용자'} 님이 설치를 요청했습니다. [프로그램 관리]에서 승인하거나 거절하세요.",
                          agent.machine_id)
         m.log_event(db, agent.hostname, f"셀프 설치 요청 (승인 대기): {name} by {user or '-'}")

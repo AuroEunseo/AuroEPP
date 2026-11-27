@@ -13,7 +13,15 @@ interface UploadResult {
   size: number;
   sha256: string;
   kind: 'msi' | 'exe';
+  sig_status?: string;
+  sig_label?: string;
+  sig_signer?: string;
+  av_status?: string;
 }
+
+const SIG_TONE: Record<string, string> = { valid: 'badge-ok', unsigned: 'badge-warn', invalid: 'badge-danger', unknown: '' };
+const sigBadge = (st?: string, label?: string, signer?: string) =>
+  st ? <span className={`badge ${SIG_TONE[st] || ''}`} title={signer || ''}>{label || st}</span> : null;
 
 const fmtSize = (n: number) =>
   n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`;
@@ -375,6 +383,12 @@ export const ProgramsPage: React.FC = () => {
           </div>
           <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 12 }}>
             {uploaded.kind.toUpperCase()} · {fmtSize(uploaded.size)} · SHA-256 {uploaded.sha256}
+            <div style={{ marginTop: 6, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              형식 확인 ✓ · 코드 서명 {sigBadge(uploaded.sig_status, uploaded.sig_label, uploaded.sig_signer)}
+              {uploaded.sig_signer && <span>서명자: {uploaded.sig_signer.slice(0, 80)}</span>}
+              {uploaded.av_status === 'clean' && <span className="badge badge-ok">Defender 검사 통과</span>}
+              {uploaded.av_status === 'skipped' && <span className="badge">백신 검사 생략 (Defender 없음)</span>}
+            </div>
           </div>
           <PackageForm
             kind={uploaded.kind}
@@ -457,7 +471,9 @@ export const ProgramsPage: React.FC = () => {
                         <PackageIcon id={p.id} name={p.name} hasIcon={p.has_icon} rev={p.icon_rev} />
                         <div>
                           <strong>{p.name}</strong> <span style={{ color: 'var(--text-secondary)' }}>{p.version}</span>
-                          <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{p.filename}</div>
+                          <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            {p.filename} {sigBadge(p.sig_status, p.sig_label, p.sig_signer)}
+                          </div>
                         </div>
                       </div>
                     </td>
