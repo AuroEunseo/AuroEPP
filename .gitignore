@@ -31,3 +31,7 @@ bak/
 build/Aurora*/
 electron-agent/resources/AuroraAgentEngine/
 electron-console/resources/AuroraServerEngine/
+
+# --- 빌드 때마다 PyInstaller 가 PC 절대 경로로 다시 만드는 파일 / 실행 로그 ---
+/*.spec
+logs/

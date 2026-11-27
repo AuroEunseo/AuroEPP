@@ -1,5 +1,6 @@
-import React from 'react';
-import { ArrowUpRight, CheckCircle2, RefreshCw, ShieldCheck, Terminal, XCircle } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ArrowUpRight, CheckCircle2, HardDrive, RefreshCw, ShieldCheck, Terminal, XCircle } from 'lucide-react';
+import { apiFetch } from '../api';
 import { useConsole } from '../context/ConsoleContext';
 import { useAgentDecision } from '../hooks/useAgentDecision';
 import { isAgentOnline, isPolicyApplied } from '../utils/agent';
@@ -12,6 +13,10 @@ export const DashboardPage: React.FC = () => {
   const agents = state.agents;
   const pending = state.pending_agents || [];
   const isOnline = (a: Agent) => isAgentOnline(a, state.now);
+  const [dev, setDev] = useState<any>(null);
+  useEffect(() => {
+    apiFetch('/device-security/summary').then(setDev).catch(() => setDev(null));
+  }, [lastRefreshed]);
   const compliancePct = agents.length
     ? Math.round((100 * agents.filter(isPolicyApplied).length) / agents.length)
     : 0;
@@ -97,6 +102,47 @@ export const DashboardPage: React.FC = () => {
           <span className="kpi-sub">패치 완료 후 재시작 필요</span>
         </div>
       </div>
+
+      {dev && (
+        <section className="glass-card panel">
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <HardDrive size={16} style={{ color: 'var(--accent-text)' }} />
+              <span>장치 보안 요약</span>
+            </h3>
+            <button onClick={() => navigate('device-file-logs')} className="btn btn-ghost" style={{ fontSize: 12 }}>
+              파일 반출 기록 보기 →
+            </button>
+          </div>
+          <div className="mini-stats">
+            <div className="mini-stat" onClick={() => navigate('device-usb-policy')}>
+              <span className="l">저장장치 차단 PC</span>
+              <span className="v" style={{ color: '#f43f5e' }}>{dev.modes.block}대</span>
+              <span className="s">읽기 전용 {dev.modes.readonly}대 · 허용 {dev.modes.allow}대</span>
+            </div>
+            <div className="mini-stat" onClick={() => navigate('device-usb-policy')}>
+              <span className="l">정책 적용 대기</span>
+              <span className="v" style={{ color: dev.pending ? '#d97706' : 'var(--text-primary)' }}>{dev.pending}대</span>
+              <span className="s">{dev.temporary ? `임시 허용 중 ${dev.temporary}대` : '꺼진 PC는 다음 연결 시 적용'}</span>
+            </div>
+            <div className="mini-stat" onClick={() => navigate('device-file-logs')}>
+              <span className="l">저장장치 연결 (24시간)</span>
+              <span className="v">{dev.day.connected}건</span>
+              <span className="s">7일 {dev.week.connected}건</span>
+            </div>
+            <div className="mini-stat" onClick={() => navigate('device-file-logs')}>
+              <span className="l">차단된 연결 (24시간)</span>
+              <span className="v" style={{ color: dev.day.blocked ? '#f43f5e' : 'var(--text-primary)' }}>{dev.day.blocked}건</span>
+              <span className="s">7일 {dev.week.blocked}건</span>
+            </div>
+            <div className="mini-stat" onClick={() => navigate('device-file-logs')}>
+              <span className="l">파일 반출 (24시간)</span>
+              <span className="v" style={{ color: dev.day.file_writes ? '#d97706' : 'var(--text-primary)' }}>{dev.day.file_writes}건</span>
+              <span className="s">7일 {dev.week.file_writes}건 · 삭제 {dev.week.file_deletes}건</span>
+            </div>
+          </div>
+        </section>
+      )}
 
       {pending.length > 0 && (
         <section className="pending-banner">

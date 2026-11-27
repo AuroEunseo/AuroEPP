@@ -1,25 +1,71 @@
-"""Small, change-based endpoint telemetry for network links and USB storage."""
+"""장치 보안: 네트워크 연결·이동식 저장장치 감지와 저장장치 정책(허용 / 읽기 전용 / 차단)
+
+- 감지: Windows 장치 알림(디스크·휴대 기기 도착/제거, 네트워크 인터페이스 변경)으로 깨어나
+        현재 상태를 조회하고 직전 스냅샷과 비교해 변경분만 이벤트로 만든다.
+        알림 등록에 실패한 PC에서는 15초마다 조회한다.
+- 대상: USB 버스 디스크(UAS 방식 USB SSD 포함), SD 카드, 휴대폰·카메라(MTP/WPD)
+- 정책:
+    allow    — 회사 정책으로 바꾼 값을 모두 원래대로 되돌린다.
+    readonly — 이동식 디스크·휴대 기기·CD/DVD 쓰기 거부 정책 + USB 디스크 읽기 전용 속성
+    block    — 모든 이동식 저장장치 접근 거부 정책(Deny_All) + 연결된 USB·SD 디스크 장치 비활성화
+  정책값은 처음 바꾸기 전의 원래 값을 기록해 두었다가 허용으로 돌아갈 때 그대로 복원한다.
+"""
 import json
 import os
-import re
 import subprocess
 import sys
 import threading
 import time
+import uuid
 
+from agent_log import get_logger
 from config import DATA_DIR
+
+log = get_logger()
 
 IS_WIN = sys.platform == "win32"
 SNAPSHOT_FILE = os.path.join(DATA_DIR, "endpoint_snapshot.json")
 USB_POLICY_STATE_FILE = os.path.join(DATA_DIR, "usb_storage_policy_state.json")
 NOWIN = 0x08000000 if IS_WIN else 0
+POLL_FALLBACK_SEC = 15
+
+MODES = ("allow", "readonly", "block")
+MODE_LABEL = {"allow": "허용", "readonly": "읽기 전용", "block": "차단"}
+
+POLICY_ROOT = r"SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices"
+CLASS_REMOVABLE_DISK = "{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}"
+CLASS_CDROM = "{53f56308-b6bf-11d0-94f2-00a0c91efb8b}"
+CLASS_WPD_1 = "{6AC27878-A6FA-4155-BA85-F98F491D4F33}"
+CLASS_WPD_2 = "{F33FDC04-D1AC-4E8E-9A30-19BBD4B108AE}"
+
+# 모드별로 '1'로 설정할 정책값 (하위 키, 값 이름)
+POLICY_VALUES = {
+    "allow": [],
+    "readonly": [(CLASS_REMOVABLE_DISK, "Deny_Write"), (CLASS_CDROM, "Deny_Write"),
+                 (CLASS_WPD_1, "Deny_Write"), (CLASS_WPD_2, "Deny_Write")],
+    "block": [("", "Deny_All")],
+}
+ALL_MANAGED = sorted({v for vals in POLICY_VALUES.values() for v in vals})
+
+CM_DISABLE_ABSOLUTE = 0x1
+CM_DISABLE_UI_NOT_OK = 0x4
+CM_LOCATE_DEVNODE_PHANTOM = 0x1
+CR_SUCCESS = 0
 
 
-def _powershell_json(script: str):
+# ----------------------------------------------------------------------------
+# 조회
+# ----------------------------------------------------------------------------
+def _powershell_json(script: str, timeout: int = 20):
     if not IS_WIN:
         return {}
-    p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                       capture_output=True, text=True, timeout=15, creationflags=NOWIN)
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, creationflags=NOWIN)
+    except Exception as e:  # noqa: BLE001
+        log.warning("PowerShell 조회 실패: %s", e)
+        return {}
     if p.returncode != 0:
         return {}
     try:
@@ -28,69 +74,172 @@ def _powershell_json(script: str):
         return {}
 
 
-def _network_state() -> list[dict]:
-    rows = _powershell_json(
-        "@(Get-NetConnectionProfile -ErrorAction SilentlyContinue | "
-        "Select-Object Name,InterfaceAlias,NetworkCategory,IPv4Connectivity) | ConvertTo-Json -Compress"
-    )
+def _as_list(rows) -> list:
     if isinstance(rows, dict):
-        rows = [rows]
-    if not isinstance(rows, list):
-        rows = []
-    wlan = ""
-    try:
-        p = subprocess.run(["netsh", "wlan", "show", "interfaces"], capture_output=True,
-                           text=True, timeout=5, creationflags=NOWIN)
-        if "State                  : connected" in p.stdout:
-            match = re.search(r"^\s*SSID\s*:\s*(.+?)\s*$", p.stdout, re.MULTILINE)
-            wlan = match.group(1)[:128] if match else ""
-    except Exception:
-        pass
+        return [rows] if rows else []
+    return rows if isinstance(rows, list) else []
+
+
+PS_NETWORK = r"""
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$ssid = ''
+try {
+  $w = netsh wlan show interfaces
+  if ($w -match '^\s*(State|상태)\s*:\s*(connected|연결됨)') {
+    $m = $w | Select-String -Pattern '^\s*SSID\s*:\s*(.+?)\s*$' | Select-Object -First 1
+    if ($m) { $ssid = $m.Matches[0].Groups[1].Value }
+  }
+} catch {}
+$rows = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
+  $a = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue
+  [pscustomobject]@{
+    interface    = [string]$_.InterfaceAlias
+    profile      = [string]$_.Name
+    connectivity = [string]$_.IPv4Connectivity
+    media        = [string]$a.PhysicalMediaType
+    ssid         = $ssid
+  }
+})
+ConvertTo-Json -InputObject $rows -Compress
+"""
+
+# USB 버스(7) · SD(12) 디스크: MSFT_Disk 의 BusType 으로 찾고 Win32_DiskDrive 와 디스크 번호로 연결
+# (UAS 방식 USB SSD 는 Win32_DiskDrive 에서 InterfaceType 이 SCSI 로 보이므로 BusType 기준으로 판단)
+PS_STORAGE = r"""
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$out = @()
+$drives = @{}
+Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object { $drives[[int]$_.Index] = $_ }
+Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_Disk -ErrorAction SilentlyContinue |
+  Where-Object { $_.BusType -eq 7 -or $_.BusType -eq 12 } | ForEach-Object {
+    $disk = $_
+    $d = $drives[[int]$disk.Number]
+    $letters = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue |
+                 Where-Object { $_.DriveLetter } | ForEach-Object { [string]$_.DriveLetter + ':' })
+    $out += [pscustomobject]@{
+      kind = $(if ($disk.BusType -eq 12) { 'sd_card' } else { 'usb_disk' })
+      model = [string]$disk.FriendlyName
+      serial = ([string]$disk.SerialNumber).Trim()
+      device_id = [string]$d.PNPDeviceID
+      disk_number = [int]$disk.Number
+      size_gb = [math]::Round($disk.Size / 1GB, 1)
+      read_only = [bool]$disk.IsReadOnly
+      drives = ($letters -join ',')
+    }
+  }
+Get-CimInstance Win32_PnPEntity -Filter "PNPClass='WPD'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.Status -eq 'OK' } | ForEach-Object {
+    $out += [pscustomobject]@{ kind = 'portable'; model = [string]$_.Name; serial = '';
+      device_id = [string]$_.PNPDeviceID; disk_number = -1; size_gb = 0; read_only = $false; drives = '' }
+  }
+ConvertTo-Json -InputObject @($out) -Compress
+"""
+
+
+def _network_state() -> list[dict]:
     out = []
-    for row in rows:
-        alias = str(row.get("InterfaceAlias") or "")[:128]
-        alias_lower = alias.lower()
-        wireless = any(token in alias_lower for token in ("wi-fi", "wifi", "wireless", "wlan", "무선"))
-        out.append({"interface": alias, "connection_type": "wifi" if wireless else "ethernet",
-                    "ssid": (wlan or str(row.get("Name") or ""))[:128] if wireless else "",
-                    "profile": str(row.get("Name") or "")[:128],
-                    "connectivity": str(row.get("IPv4Connectivity") or "")[:32]})
+    for r in _as_list(_powershell_json(PS_NETWORK)):
+        media = str(r.get("media") or "")
+        alias = str(r.get("interface") or "")[:128]
+        wireless = "802.11" in media or any(t in alias.lower() for t in ("wi-fi", "wifi", "wireless", "wlan", "무선"))
+        out.append({
+            "interface": alias,
+            "connection_type": "wifi" if wireless else "ethernet",
+            "ssid": (str(r.get("ssid") or "") or str(r.get("profile") or ""))[:128] if wireless else "",
+            "profile": str(r.get("profile") or "")[:128],
+            "connectivity": str(r.get("connectivity") or "")[:32],
+        })
     return sorted(out, key=lambda x: (x["interface"], x["profile"]))
 
 
-def _usb_storage_state() -> list[dict]:
-    rows = _powershell_json(
-        "@(Get-CimInstance Win32_DiskDrive -Filter \"InterfaceType='USB'\" -ErrorAction SilentlyContinue | "
-        "Select-Object Model,SerialNumber,PNPDeviceID) | ConvertTo-Json -Compress"
-    )
-    if isinstance(rows, dict):
-        rows = [rows]
-    if not isinstance(rows, list):
-        rows = []
-    return sorted([{"model": str(r.get("Model") or "")[:128],
-                    "serial": str(r.get("SerialNumber") or "")[:128],
-                    "device_id": str(r.get("PNPDeviceID") or "")[:512]}
-                   for r in rows], key=lambda x: x["device_id"])
+def storage_devices() -> list[dict]:
+    out = []
+    for r in _as_list(_powershell_json(PS_STORAGE)):
+        dev = str(r.get("device_id") or "")[:512]
+        if not dev:
+            continue
+        out.append({
+            "kind": str(r.get("kind") or "usb_disk"),
+            "model": str(r.get("model") or "")[:128],
+            "serial": str(r.get("serial") or "")[:128],
+            "device_id": dev,
+            "disk_number": int(r.get("disk_number") if r.get("disk_number") is not None else -1),
+            "size_gb": r.get("size_gb") or 0,
+            "drives": str(r.get("drives") or "")[:32],
+        })
+    return sorted(out, key=lambda x: x["device_id"])
+
+
+# 이전 버전 호환용 이름
+_usb_storage_state = storage_devices
+
+
+def _load_snapshot() -> dict:
+    try:
+        with open(SNAPSHOT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_snapshot(data: dict) -> None:
+    tmp = SNAPSHOT_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, SNAPSHOT_FILE)
+
+
+def _event(category: str, event: str, details: dict, now: float) -> dict:
+    return {"uid": uuid.uuid4().hex, "category": category, "event": event, "details": details, "ts": now}
+
+
+def diff_states(previous: dict, current: dict, now: float) -> list[dict]:
+    """직전 스냅샷과 현재 상태를 비교해 연결/해제 이벤트 목록을 만든다"""
+    events = []
+    old_net = {json.dumps(x, sort_keys=True): x for x in previous.get("network", [])}
+    new_net = {json.dumps(x, sort_keys=True): x for x in current.get("network", [])}
+    for key in sorted(old_net.keys() - new_net.keys()):
+        events.append(_event("network", "disconnected", old_net[key], now))
+    for key in sorted(new_net.keys() - old_net.keys()):
+        events.append(_event("network", "connected", new_net[key], now))
+    old_dev = {x.get("device_id"): x for x in previous.get("usb", []) if x.get("device_id")}
+    new_dev = {x.get("device_id"): x for x in current.get("usb", []) if x.get("device_id")}
+    for key in sorted(old_dev.keys() - new_dev.keys()):
+        events.append(_event("removable_storage", "disconnected", old_dev[key], now))
+    for key in sorted(new_dev.keys() - old_dev.keys()):
+        events.append(_event("removable_storage", "connected", new_dev[key], now))
+    return events
 
 
 def collect_changes() -> list[dict]:
-    """Compare current network and USB state against the last event snapshot."""
+    """현재 네트워크·저장장치 상태를 조회해 직전 스냅샷과 다른 부분만 이벤트로 돌려준다"""
     if not IS_WIN:
+        return []
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        current = {"network": _network_state(), "usb": storage_devices()}
+        previous = _load_snapshot()
+        events = diff_states({"network": previous.get("network", []), "usb": previous.get("usb", [])},
+                             current, time.time())
+        _save_snapshot(current)
+        return events
+    except Exception as e:  # noqa: BLE001
+        log.warning("장치 상태 조회 실패: %s", e)
         return []
 
 
-def start_event_monitor(stop_event, on_events):
-    """Watch Windows network-interface and disk-interface notifications.
+def current_storage_snapshot() -> list[dict]:
+    """마지막으로 조회한 저장장치 목록 (파일 반출 기록에 장치 이름을 붙일 때 사용)"""
+    return list(_load_snapshot().get("usb", []))
 
-    Native callbacks only wake a worker thread. PowerShell/CIM queries and HTTP
-    reporting stay off the Windows notification callback thread.
-    """
-    if not IS_WIN:
-        return None
 
-    changed = threading.Event()
-    handles = []
-    keepalive = []
+# ----------------------------------------------------------------------------
+# 감시 스레드
+# ----------------------------------------------------------------------------
+def _register_notifications(changed: threading.Event):
+    """디스크·휴대 기기 장치 알림과 네트워크 인터페이스 변경 알림 등록. (해제 정보, 콜백 보관) 반환"""
+    handles, keepalive = [], []
     try:
         import ctypes
         from ctypes import wintypes
@@ -115,205 +264,301 @@ def start_event_monitor(stop_event, on_events):
                         ("FilterType", wintypes.DWORD), ("Reserved", wintypes.DWORD),
                         ("u", FILTER_UNION)]
 
-        # GUID_DEVINTERFACE_DISK — arrival/removal of disk interfaces, including USB disks.
-        disk_guid = GUID(0x53F56307, 0xB6BF, 0x11D0,
-                         (ctypes.c_ubyte * 8)(0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0xFB, 0x8B))
-        filter_data = CM_NOTIFY_FILTER()
-        filter_data.cbSize = ctypes.sizeof(CM_NOTIFY_FILTER)
-        filter_data.FilterType = 0  # CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE
-        filter_data.Device.ClassGuid = disk_guid
         cm = ctypes.WinDLL("CfgMgr32.dll")
         cm.CM_Register_Notification.argtypes = [ctypes.POINTER(CM_NOTIFY_FILTER), ctypes.c_void_p,
                                                  ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
         cm.CM_Register_Notification.restype = wintypes.DWORD
         cm.CM_Unregister_Notification.argtypes = [ctypes.c_void_p]
-        notify_cb = ctypes.WINFUNCTYPE(wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
-                                       wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)(
-            lambda *_args: (changed.set() or 0)
-        )
-        disk_handle = ctypes.c_void_p()
-        if cm.CM_Register_Notification(ctypes.byref(filter_data), None, notify_cb, ctypes.byref(disk_handle)) == 0:
-            handles.append((cm, disk_handle))
-            keepalive.append(notify_cb)
-
-        # NotifyIpInterfaceChange wakes on wired/Wi-Fi interface state and profile transitions.
-        class IP_INTERFACE_ROW(ctypes.Structure):
-            _fields_ = [("_opaque", ctypes.c_byte * 512)]
+        cb = ctypes.WINFUNCTYPE(wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                                wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)(lambda *_a: (changed.set() or 0))
+        keepalive.append(cb)
+        guids = [
+            (0x53F56307, 0xB6BF, 0x11D0, (0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0xFB, 0x8B)),  # 디스크
+            (0x6AC27878, 0xA6FA, 0x4155, (0xBA, 0x85, 0xF9, 0x8F, 0x49, 0x1D, 0x4F, 0x33)),  # 휴대 기기(WPD)
+        ]
+        for d1, d2, d3, d4 in guids:
+            flt = CM_NOTIFY_FILTER()
+            flt.cbSize = ctypes.sizeof(CM_NOTIFY_FILTER)
+            flt.FilterType = 0  # CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE
+            flt.Device.ClassGuid = GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*d4))
+            h = ctypes.c_void_p()
+            if cm.CM_Register_Notification(ctypes.byref(flt), None, cb, ctypes.byref(h)) == 0:
+                handles.append(("cm", cm, h))
 
         iphlp = ctypes.WinDLL("Iphlpapi.dll")
-        ip_cb = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)(
-            lambda *_args: changed.set()
-        )
-        ip_handle = ctypes.c_void_p()
+        ip_cb = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)(lambda *_a: changed.set())
+        keepalive.append(ip_cb)
         iphlp.NotifyIpInterfaceChange.argtypes = [wintypes.ULONG, ctypes.c_void_p, ctypes.c_void_p,
                                                    wintypes.BOOLEAN, ctypes.POINTER(ctypes.c_void_p)]
         iphlp.NotifyIpInterfaceChange.restype = wintypes.DWORD
-        if iphlp.NotifyIpInterfaceChange(0, ip_cb, None, False, ctypes.byref(ip_handle)) == 0:
-            handles.append((iphlp, ip_handle))
-            keepalive.append(ip_cb)
-    except Exception:
-        # Keep the service alive if a Windows build lacks one of the notification APIs.
-        pass
+        iphlp.CancelMibChangeNotify2.argtypes = [ctypes.c_void_p]
+        h = ctypes.c_void_p()
+        if iphlp.NotifyIpInterfaceChange(0, ip_cb, None, False, ctypes.byref(h)) == 0:
+            handles.append(("ip", iphlp, h))
+    except Exception as e:  # noqa: BLE001
+        log.warning("장치 알림 등록 실패 → %d초 주기 조회로 대체: %s", POLL_FALLBACK_SEC, e)
+    return handles, keepalive
+
+
+def start_event_monitor(stop_event, on_events):
+    """장치·네트워크 변경을 감시하는 백그라운드 스레드 시작.
+
+    Windows 알림 콜백은 깨우기만 하고, PowerShell 조회와 보고는 이 스레드에서 처리한다.
+    """
+    if not IS_WIN:
+        return None
+    changed = threading.Event()
 
     def monitor():
-        _ = keepalive  # keep native callback function objects alive for the registration lifetime
+        handles, keepalive = _register_notifications(changed)
+        _ = keepalive  # 콜백 객체가 해제되지 않도록 스레드가 살아 있는 동안 보관
+        last_poll = 0.0
         try:
-            initial = collect_changes()
-            if initial:
-                on_events(initial)
+            events = collect_changes()
+            if events:
+                on_events(events)
+            last_poll = time.time()
             while not stop_event.is_set():
-                changed.wait(1.0)
+                fired = changed.wait(1.0)
                 if stop_event.is_set():
                     break
-                if not changed.is_set():
-                    if not handles:
-                        events = collect_changes()
-                        if events:
-                            on_events(events)
+                if fired:
+                    # 장치 연결 직후에는 드라이브 문자 할당 등이 이어지므로 잠시 모아서 한 번에 조회
+                    time.sleep(1.5)
+                    changed.clear()
+                elif handles and time.time() - last_poll < 300:
+                    continue  # 알림이 동작하면 5분마다 한 번만 확인 (놓친 변경 보정)
+                elif not handles and time.time() - last_poll < POLL_FALLBACK_SEC:
                     continue
-                changed.clear()
+                last_poll = time.time()
                 events = collect_changes()
                 if events:
                     on_events(events)
+        except Exception:  # noqa: BLE001
+            log.exception("장치 감시 스레드 오류")
         finally:
-            for dll, handle in handles:
+            for kind, dll, h in handles:
                 try:
-                    if getattr(dll, "_name", "").lower().startswith("cfgmgr32"):
-                        dll.CM_Unregister_Notification(handle)
+                    if kind == "cm":
+                        dll.CM_Unregister_Notification(h)
                     else:
-                        dll.CancelMibChangeNotify2(handle)
-                except Exception:
+                        dll.CancelMibChangeNotify2(h)
+                except Exception:  # noqa: BLE001
                     pass
 
     t = threading.Thread(target=monitor, name="AuroEPP-EndpointEvents", daemon=True)
     t.start()
     return t
+
+
+# ----------------------------------------------------------------------------
+# 저장장치 정책
+# ----------------------------------------------------------------------------
+def _load_state() -> dict:
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        current = {"network": _network_state(), "usb": _usb_storage_state()}
-        try:
-            with open(SNAPSHOT_FILE, "r", encoding="utf-8") as f:
-                previous = json.load(f)
-        except (OSError, ValueError):
-            previous = {"network": [], "usb": []}
-        now = time.time()
-        events = []
-        old_net = {json.dumps(x, sort_keys=True): x for x in previous.get("network", [])}
-        new_net = {json.dumps(x, sort_keys=True): x for x in current["network"]}
-        for key in old_net.keys() - new_net.keys():
-            events.append({"category": "network", "event": "disconnected", "details": old_net[key], "ts": now})
-        for key in new_net.keys() - old_net.keys():
-            events.append({"category": "network", "event": "connected", "details": new_net[key], "ts": now})
-        old_usb = {x.get("device_id"): x for x in previous.get("usb", []) if x.get("device_id")}
-        new_usb = {x.get("device_id"): x for x in current["usb"] if x.get("device_id")}
-        for key in old_usb.keys() - new_usb.keys():
-            events.append({"category": "removable_storage", "event": "disconnected", "details": old_usb[key], "ts": now})
-        for key in new_usb.keys() - old_usb.keys():
-            events.append({"category": "removable_storage", "event": "connected", "details": new_usb[key], "ts": now})
-        tmp = SNAPSHOT_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(current, f, ensure_ascii=False)
-        os.replace(tmp, SNAPSHOT_FILE)
-        return events
-    except Exception:
-        return []
+        with open(USB_POLICY_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        # 이전 버전 형식({"baseline": {...}, "disabled_ids": [...]}) 변환
+        if "baseline" in data and "values" not in data:
+            b = data.get("baseline") or {}
+            data = {"values": {"|Deny_All": b}, "disabled_ids": data.get("disabled_ids", []), "readonly_ids": []}
+        data.setdefault("values", {})
+        data.setdefault("disabled_ids", [])
+        data.setdefault("readonly_ids", [])
+        return data
+    except (OSError, ValueError):
+        return {"values": {}, "disabled_ids": [], "readonly_ids": []}
 
 
-def apply_usb_storage_policy(blocked: bool) -> tuple[bool, str]:
-    """Enforce USB mass-storage policy and immediately disable/enable its disk devices."""
-    if not IS_WIN:
-        return False, "USB 저장장치 정책은 Windows에서만 적용할 수 있습니다."
-    import winreg
-    path = r"SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices"
-    try:
-        access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY
-        current = None
-        current_type = None
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, access) as key:
-                current, current_type = winreg.QueryValueEx(key, "Deny_All")
-        except FileNotFoundError:
-            pass
-        try:
-            with open(USB_POLICY_STATE_FILE, "r", encoding="utf-8") as f:
-                state = json.load(f)
-        except (OSError, ValueError):
-            state = None
-
-        import ctypes
-        from ctypes import wintypes
-        cm = ctypes.WinDLL("CfgMgr32.dll")
-        cm.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(wintypes.ULONG), wintypes.LPWSTR, wintypes.ULONG]
-        cm.CM_Locate_DevNodeW.restype = wintypes.DWORD
-        cm.CM_Disable_DevNode.argtypes = [wintypes.ULONG, wintypes.ULONG]
-        cm.CM_Enable_DevNode.argtypes = [wintypes.ULONG, wintypes.ULONG]
-        cm.CM_Disable_DevNode.restype = cm.CM_Enable_DevNode.restype = wintypes.DWORD
-
-        if blocked:
-            if state is None:
-                state = {"baseline": {"exists": current is not None, "value": current, "type": current_type},
-                         "disabled_ids": []}
-                with open(USB_POLICY_STATE_FILE, "w", encoding="utf-8") as f:
-                    json.dump(state, f, ensure_ascii=False)
-            if current != 1:
-                with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, path, 0, access) as key:
-                    winreg.SetValueEx(key, "Deny_All", 0, winreg.REG_DWORD, 1)
-
-            known = set(state.get("disabled_ids", []))
-            failures = []
-            for disk in _usb_storage_state():
-                instance_id = disk.get("device_id", "")
-                if not instance_id or instance_id in known:
-                    continue
-                devinst = wintypes.ULONG()
-                cr = cm.CM_Locate_DevNodeW(ctypes.byref(devinst), instance_id, 0)
-                if cr == 0:
-                    # CM_DISABLE_PERSIST keeps the selected device blocked through reboot until the policy is lifted.
-                    cr = cm.CM_Disable_DevNode(devinst, 0x1 | 0x4)
-                if cr == 0:
-                    known.add(instance_id)
-                    state["disabled_ids"] = sorted(known)
-                    with open(USB_POLICY_STATE_FILE, "w", encoding="utf-8") as f:
-                        json.dump(state, f, ensure_ascii=False)
-                else:
-                    failures.append(f"{disk.get('model') or instance_id}: 장치 분리 실패(CR={cr})")
-            state["disabled_ids"] = sorted(known)
-            with open(USB_POLICY_STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False)
-            if failures:
-                return False, "차단 정책은 저장했지만 일부 USB 저장장치가 아직 연결되어 있습니다. " + "; ".join(failures[:3])
-            return True, "USB 차단 정책을 적용하고 연결된 USB 저장장치를 분리했습니다."
-
-        if state is None:
-            return True, ""
-
-        baseline = state.get("baseline", {})
-        if baseline.get("exists"):
-            with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, path, 0, access) as key:
-                winreg.SetValueEx(key, "Deny_All", 0, int(baseline.get("type") or winreg.REG_DWORD), baseline.get("value"))
-        elif current is not None:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, access) as key:
-                winreg.DeleteValue(key, "Deny_All")
-
-        failures = []
-        remaining = []
-        for instance_id in state.get("disabled_ids", []):
-            devinst = wintypes.ULONG()
-            cr = cm.CM_Locate_DevNodeW(ctypes.byref(devinst), instance_id, 0)
-            if cr == 0:
-                cr = cm.CM_Enable_DevNode(devinst, 0)
-            if cr != 0:
-                failures.append(f"{instance_id}: 재연결 실패(CR={cr})")
-                remaining.append(instance_id)
-        if remaining:
-            state["disabled_ids"] = remaining
-            with open(USB_POLICY_STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False)
-            return False, "허용 정책은 저장했지만 일부 장치를 다시 연결하지 못했습니다. " + "; ".join(failures[:3])
+def _save_state(state: dict) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not state.get("values") and not state.get("disabled_ids") and not state.get("readonly_ids"):
         try:
             os.remove(USB_POLICY_STATE_FILE)
         except FileNotFoundError:
             pass
-        return True, "USB 차단 정책을 해제하고 연결된 장치를 다시 활성화했습니다."
-    except Exception as e:
-        return False, f"USB 저장장치 정책 적용 실패: {e}"
+        return
+    tmp = USB_POLICY_STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+    os.replace(tmp, USB_POLICY_STATE_FILE)
+
+
+def _reg():
+    import winreg
+    return winreg
+
+
+def _key_path(sub: str) -> str:
+    return POLICY_ROOT + ("\\" + sub if sub else "")
+
+
+def _read_value(sub: str, name: str):
+    winreg = _reg()
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _key_path(sub), 0,
+                            winreg.KEY_QUERY_VALUE | winreg.KEY_WOW64_64KEY) as k:
+            value, typ = winreg.QueryValueEx(k, name)
+            return {"exists": True, "value": value, "type": typ}
+    except FileNotFoundError:
+        return {"exists": False, "value": None, "type": None}
+
+
+def _write_value(sub: str, name: str, record: dict) -> None:
+    winreg = _reg()
+    acc = winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY
+    if record.get("exists"):
+        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, _key_path(sub), 0, acc) as k:
+            winreg.SetValueEx(k, name, 0, int(record.get("type") or winreg.REG_DWORD), record.get("value"))
+    else:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _key_path(sub), 0, acc) as k:
+                winreg.DeleteValue(k, name)
+        except FileNotFoundError:
+            pass
+
+
+def _apply_policy_values(mode: str, state: dict) -> None:
+    """모드에 맞게 정책값을 설정하고, 모드에서 빠진 값은 처음 기록한 원래 값으로 되돌린다"""
+    wanted = set(POLICY_VALUES[mode])
+    for sub, name in ALL_MANAGED:
+        key = f"{sub}|{name}"
+        if (sub, name) in wanted:
+            cur = _read_value(sub, name)
+            if key not in state["values"]:
+                state["values"][key] = cur  # 처음 바꾸기 전 원래 값
+                _save_state(state)
+            if not (cur["exists"] and cur["value"] == 1):
+                _write_value(sub, name, {"exists": True, "value": 1, "type": _reg().REG_DWORD})
+        elif key in state["values"]:
+            _write_value(sub, name, state["values"].pop(key))
+            _save_state(state)
+
+
+def _cfgmgr():
+    import ctypes
+    from ctypes import wintypes
+    cm = ctypes.WinDLL("CfgMgr32.dll")
+    cm.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(wintypes.ULONG), wintypes.LPWSTR, wintypes.ULONG]
+    cm.CM_Locate_DevNodeW.restype = wintypes.DWORD
+    cm.CM_Disable_DevNode.argtypes = [wintypes.ULONG, wintypes.ULONG]
+    cm.CM_Enable_DevNode.argtypes = [wintypes.ULONG, wintypes.ULONG]
+    cm.CM_Disable_DevNode.restype = cm.CM_Enable_DevNode.restype = wintypes.DWORD
+    return cm, ctypes, wintypes
+
+
+def _disable_device(instance_id: str) -> int:
+    cm, ctypes, wintypes = _cfgmgr()
+    devinst = wintypes.ULONG()
+    cr = cm.CM_Locate_DevNodeW(ctypes.byref(devinst), instance_id, 0)
+    if cr != CR_SUCCESS:
+        return cr
+    # 먼저 정상 분리를 시도하고, 파일 사용 중 등으로 거부되면 강제 분리 (차단 정책이므로 반출 경로를 확실히 닫음)
+    cr = cm.CM_Disable_DevNode(devinst, CM_DISABLE_UI_NOT_OK)
+    if cr != CR_SUCCESS:
+        cr = cm.CM_Disable_DevNode(devinst, CM_DISABLE_UI_NOT_OK | CM_DISABLE_ABSOLUTE)
+    return cr
+
+
+def _enable_device(instance_id: str) -> int:
+    cm, ctypes, wintypes = _cfgmgr()
+    devinst = wintypes.ULONG()
+    cr = cm.CM_Locate_DevNodeW(ctypes.byref(devinst), instance_id, CM_LOCATE_DEVNODE_PHANTOM)
+    if cr != CR_SUCCESS:
+        return cr
+    return cm.CM_Enable_DevNode(devinst, 0)
+
+
+def _set_disk_readonly(disk_number: int, readonly: bool) -> bool:
+    if disk_number < 0:
+        return False
+    flag = "$true" if readonly else "$false"
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                            f"Set-Disk -Number {int(disk_number)} -IsReadOnly {flag} -ErrorAction Stop"],
+                           capture_output=True, text=True, timeout=20, creationflags=NOWIN)
+        return p.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _label(dev: dict) -> str:
+    return dev.get("model") or dev.get("device_id", "")[:40]
+
+
+def apply_storage_policy(mode: str, devices: list[dict] | None = None) -> dict:
+    """정책 적용. 반환: {ok, mode, message, blocked: [장치], readonly: [장치]}
+
+    devices: 방금 연결된 장치만 처리할 때 전달 (없으면 현재 연결된 전체 장치를 조회)
+    """
+    if mode not in MODES:
+        mode = "allow"
+    if not IS_WIN:
+        return {"ok": False, "mode": mode, "message": "저장장치 정책은 Windows에서만 적용할 수 있습니다.",
+                "blocked": [], "readonly": []}
+    state = _load_state()
+    failures, blocked, readonly = [], [], []
+    try:
+        _apply_policy_values(mode, state)
+        present = storage_devices() if devices is None else devices
+        disks = [d for d in present if d.get("kind") in ("usb_disk", "sd_card")]
+
+        if mode == "block":
+            known = set(state["disabled_ids"])
+            for d in disks:
+                cr = _disable_device(d["device_id"])
+                if cr == CR_SUCCESS:
+                    known.add(d["device_id"])
+                    blocked.append(_label(d))
+                else:
+                    failures.append(f"{_label(d)}: 장치 비활성화 실패(CR={cr})")
+            state["disabled_ids"] = sorted(known)
+            # 휴대 기기(MTP)는 접근 거부 정책으로 차단 (충전은 그대로 가능)
+            blocked += [_label(d) for d in present if d.get("kind") == "portable"]
+        else:
+            # 차단 때 비활성화한 장치는 다시 사용 가능하게 (연결되어 있지 않으면 다음 정책 확인 때 다시 시도)
+            remaining = []
+            for dev_id in state["disabled_ids"]:
+                cr = _enable_device(dev_id)
+                if cr != CR_SUCCESS:
+                    remaining.append(dev_id)
+            state["disabled_ids"] = remaining
+
+        ro_ids = set(state["readonly_ids"])
+        if mode == "readonly":
+            for d in disks:
+                if _set_disk_readonly(d.get("disk_number", -1), True):
+                    ro_ids.add(d["device_id"])
+                    readonly.append(_label(d))
+                else:
+                    failures.append(f"{_label(d)}: 읽기 전용 설정 실패")
+            readonly += [_label(d) for d in present if d.get("kind") == "portable"]
+        else:
+            for d in disks:
+                if d["device_id"] in ro_ids and _set_disk_readonly(d.get("disk_number", -1), False):
+                    ro_ids.discard(d["device_id"])
+        state["readonly_ids"] = sorted(ro_ids)
+        _save_state(state)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "mode": mode, "message": f"저장장치 정책 적용 실패: {e}", "blocked": blocked,
+                "readonly": readonly}
+
+    label = MODE_LABEL[mode]
+    if failures:
+        msg = f"저장장치 '{label}' 정책은 저장했지만 일부 장치 처리 실패: " + "; ".join(failures[:3])
+        return {"ok": False, "mode": mode, "message": msg, "blocked": blocked, "readonly": readonly}
+    detail = ""
+    if blocked:
+        detail = f" (차단: {', '.join(blocked[:3])})"
+    elif readonly:
+        detail = f" (읽기 전용: {', '.join(readonly[:3])})"
+    return {"ok": True, "mode": mode, "message": f"저장장치 정책 '{label}' 적용 완료{detail}",
+            "blocked": blocked, "readonly": readonly}
+
+
+def apply_usb_storage_policy(blocked: bool) -> tuple[bool, str]:
+    """이전 버전 호환: 차단/허용 두 가지만 사용하는 호출"""
+    r = apply_storage_policy("block" if blocked else "allow")
+    return r["ok"], r["message"]

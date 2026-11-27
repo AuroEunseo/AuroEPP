@@ -14,6 +14,7 @@ import { NotificationsPage } from './pages/NotificationsPage';
 import { LogsPage } from './pages/LogsPage';
 import { FilteredLogsPage } from './pages/FilteredLogsPage';
 import { UsbStoragePolicyPage } from './pages/UsbStoragePolicyPage';
+import { DeviceLogsPage } from './pages/DeviceLogsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { useToast } from './hooks/useToast';
 import { useTheme } from './hooks/useTheme';
@@ -32,6 +33,7 @@ const PAGES: Record<MenuKey, React.ReactNode> = {
   'policy-registry': <PolicyRegistryPage />,
   'policy-rules': <KbRulesPage />,
   'device-usb-policy': <UsbStoragePolicyPage />,
+  'device-file-logs': <DeviceLogsPage />,
   programs: <ProgramsPage />,
   notifications: <NotificationsPage />,
   logs: <LogsPage />,

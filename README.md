@@ -8,8 +8,10 @@ Windows PC fleet management console and endpoint agent for an on-premises networ
 - Windows Update scan and KB allow/block/install rules. Windows Update search results include the updates returned by Windows Update Agent, including drivers offered to the device.
 - MSI/EXE package catalog and deployment tracking.
 - Operational event, access, deployment, and endpoint telemetry retention settings.
-- Change-based network profile and USB mass-storage connection logs.
-- Per-device USB mass-storage blocking from the device detail panel.
+- Change-based network profile logs, removable-storage connection logs (USB disks including UAS SSDs, SD cards, MTP phones).
+- Per-device removable-storage policy: allow / read-only / block, with time-limited temporary allow.
+- Removable-storage file write/delete logs (Windows "Audit Removable Storage" events, grouped per minute).
+- Mainboard serial number collection for asset identification.
 
 This project does not implement antivirus or ransomware detection. Keep Microsoft Defender enabled and separately managed.
 
@@ -24,9 +26,16 @@ The first server start creates an administrator account and writes its one-time 
 - Windows Update availability and installation observations: 90 days.
 - General operational, network-profile, removable-storage, package, and console access logs: 30 days.
 
-Network telemetry records link/profile changes (Wi-Fi SSID or Ethernet profile/interface). It does not record websites, URLs, traffic contents, or packet payloads. USB telemetry records USB disk model and device identifiers; it does not record files read or copied.
+Network telemetry records link/profile changes (Wi-Fi SSID or Ethernet profile/interface). It does not record websites, URLs, traffic contents, or packet payloads. USB telemetry records the storage device model, serial and device identifiers; file reads are not recorded.
 
-USB blocking is scoped to a selected Windows PC and covers USB mass-storage devices. It does not block keyboards, mice, or other USB peripherals. The policy is delivered at the next agent check-in and may take effect after Windows applies the machine policy or the device is reconnected.
+Storage policy is scoped to a selected Windows PC. "Block" sets the Windows removable-storage deny-all policy
+(USB disks, SD cards, phones/cameras over MTP, CD/DVD) and immediately disables connected USB/SD disk devices;
+"Read-only" sets the deny-write policies and marks connected USB disks read-only. Keyboards, mice and other
+non-storage USB peripherals are not affected. Switching back to "Allow" restores the original registry values.
+
+File-transfer logs record the file path, user and process for writes/deletes on removable storage. File contents
+are never read. The agent enables the "Removable Storage" advanced audit subcategory, which adds events to the
+Windows Security log; size the Security log accordingly.
 
 ## Operational notes
 

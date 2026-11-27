@@ -3,6 +3,7 @@ import { ArrowUpDown, Cpu, Download, HardDrive, Network, Power, RefreshCw, Rotat
 import { apiFetch, errorMessage } from '../api';
 import { useConsole } from '../context/ConsoleContext';
 import { Agent } from '../types';
+import { modeClass, modeLabel } from '../utils/deviceSecurity';
 import { formatLastSeen } from '../utils/format';
 import { isAgentOnline, isPolicyApplied } from '../utils/agent';
 
@@ -50,6 +51,7 @@ export const ManagedPcsPage: React.FC = () => {
         a.hostname.toLowerCase().includes(q) ||
         a.ip.toLowerCase().includes(q) ||
         (a.mac_addr || '').toLowerCase().includes(q) ||
+        (a.board_serial || '').toLowerCase().includes(q) ||
         a.os_name.toLowerCase().includes(q) ||
         a.ring.toLowerCase().includes(q)
       );
@@ -148,7 +150,7 @@ export const ManagedPcsPage: React.FC = () => {
             <input
               value={pcSearch}
               onChange={(e) => setPcSearch(e.target.value)}
-              placeholder="PC 이름, IP, MAC, OS 검색..."
+              placeholder="PC 이름, IP, MAC, OS, 메인보드 S/N 검색..."
               className="input-dark"
               style={{ width: 240, paddingLeft: 32 }}
             />
@@ -213,6 +215,7 @@ export const ManagedPcsPage: React.FC = () => {
                   배포 그룹 <ArrowUpDown size={11} style={{ verticalAlign: 'middle' }} />
                 </th>
                 <th>정책</th>
+                <th>저장장치</th>
                 <th className="sortable" onClick={() => toggleSort('pend')}>
                   대기 KB <ArrowUpDown size={11} style={{ verticalAlign: 'middle' }} />
                 </th>
@@ -278,6 +281,9 @@ export const ManagedPcsPage: React.FC = () => {
                       <span className="hw-chip mono">
                         <HardDrive size={11} /> RAM: {a.ram_gb || '-'}
                       </span>
+                      <span className="hw-chip mono" title="메인보드 시리얼">
+                        MB S/N: {a.board_serial || '수집 전'}
+                      </span>
                     </div>
                   </td>
                   <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
@@ -302,6 +308,11 @@ export const ManagedPcsPage: React.FC = () => {
                       {isApplied(a) ? '적용됨' : '대기'}
                     </span>
                   </td>
+                  <td>
+                    <span className={`badge ${modeClass(a.usb_mode || (a.usb_storage_blocked ? 'block' : 'allow'))}`}>
+                      {modeLabel(a.usb_mode || (a.usb_storage_blocked ? 'block' : 'allow'))}
+                    </span>
+                  </td>
                   <td className="mono" style={{ fontWeight: 700 }}>{a.pend.length}건</td>
                   <td>
                     {a.reboot_required ? (
@@ -314,7 +325,7 @@ export const ManagedPcsPage: React.FC = () => {
               ))}
               {processedAgents.length === 0 && (
                 <tr>
-                  <td colSpan={9} style={{ padding: 44, textAlign: 'center', color: 'var(--text-secondary)' }}>
+                  <td colSpan={10} style={{ padding: 44, textAlign: 'center', color: 'var(--text-secondary)' }}>
                     {agents.length === 0
                       ? '현재 승인된 관리중 PC가 없습니다. [승인 대기 PC] 탭에서 신규 에이전트를 승인해 주세요.'
                       : '검색 조건에 일치하는 PC가 없습니다.'}

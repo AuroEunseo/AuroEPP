@@ -37,6 +37,10 @@ pyinstaller --noconfirm --onedir --clean `
     --hidden-import "win32timezone" `
     --hidden-import "acl" `
     --hidden-import "win32security" `
+    --hidden-import "win32evtlog" `
+    --hidden-import "endpoint_telemetry" `
+    --hidden-import "dlp_audit" `
+    --hidden-import "autostart" `
     "$Root\agent\service.py"
 
 Write-Host "=== 4. NSIS 설치 마법사 빌드 (Console & Agent) ===" -ForegroundColor Cyan

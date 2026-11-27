@@ -57,6 +57,10 @@ class CheckinRequest(BaseModel):
     # 설치된 프로그램 목록 (서비스 시작 후 첫 보고, 프로그램 설치/삭제 후, 검색 요청 시에만 전송)
     software: Optional[List[Dict[str, Any]]] = None
     endpoint_events: List[Dict[str, Any]] = Field(default_factory=list)
+    board_serial: str = ""
+    # 명령 수신 확인을 지원하는 에이전트: 받은 명령 ID 를 다음 체크인 때 돌려준다
+    ack_supported: bool = False
+    acks: List[str] = Field(default_factory=list)
 
 
 class LoginRequest(BaseModel):
@@ -133,4 +137,6 @@ class RejectRequest(BaseModel):
 
 
 class UsbStoragePolicyRequest(BaseModel):
-    blocked: bool
+    mode: Optional[str] = None  # allow | readonly | block
+    blocked: Optional[bool] = None  # 이전 버전 호환
+    minutes: Optional[int] = None  # mode=allow 일 때 임시 허용 시간 (분), 지나면 이전 모드로 복귀

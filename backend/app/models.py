@@ -47,6 +47,12 @@ class Agent(Base):
     software_ts = Column(Float, nullable=True)
     usb_storage_blocked = Column(Boolean, default=False, server_default="0")
     usb_storage_applied = Column(Boolean, nullable=True)
+    # 저장장치 정책: '' = 이전 버전 값(usb_storage_blocked)을 따름 | allow | readonly | block
+    usb_mode = Column(String(16), default="", server_default="")
+    usb_mode_applied = Column(String(16), nullable=True)  # 에이전트가 적용을 확인한 모드
+    usb_temp_until = Column(Float, nullable=True)  # 임시 허용 종료 시각
+    usb_temp_prev = Column(String(16), default="", server_default="")  # 임시 허용 종료 후 돌아갈 모드
+    board_serial = Column(String(128), default="", server_default="")  # 메인보드 시리얼
 
     commands = relationship("AgentCommand", back_populates="agent", cascade="all, delete-orphan")
     reg_changes = relationship("RegistryChange", back_populates="agent", cascade="all, delete-orphan")
@@ -62,8 +68,10 @@ class AgentCommand(Base):
     # scan, install_all, install_kb, hide_kb, unhide_kb, reboot, shutdown, report_history, reg_rollback
     cmd_type = Column(String(32), nullable=False)
     payload_json = Column(Text, default="{}")
+    # queued(대기) | delivered(전달됨, 에이전트 수신 확인 대기)
     status = Column(String(20), default="queued", index=True)
     created_at = Column(Float, default=time.time, index=True)
+    delivered_at = Column(Float, nullable=True)
 
     agent = relationship("Agent", back_populates="commands")
 
@@ -198,8 +206,9 @@ class EndpointLog(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     machine_id = Column(String(64), index=True, nullable=False)
     hostname = Column(String(128), default="")
-    category = Column(String(32), index=True, nullable=False)
+    category = Column(String(32), index=True, nullable=False)  # network | removable_storage | file_transfer
     event = Column(String(32), default="")
+    event_uid = Column(String(40), nullable=True, index=True)  # 에이전트가 붙인 고유 ID (재전송 중복 방지)
     details_json = Column(Text, default="{}")
     occurred_at = Column(Float, default=time.time, index=True)
 

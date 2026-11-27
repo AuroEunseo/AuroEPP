@@ -3,6 +3,7 @@ import { X, Download, EyeOff, Eye, ShieldOff, RefreshCw, Trash2, History, Undo2,
 import { Agent, AgentDetail, QueuedCommand, RegistryChange } from '../types';
 import { apiFetch, errorMessage } from '../api';
 import { DeploymentBadge } from './programs/DeploymentBadge';
+import { modeClass, modeLabel } from '../utils/deviceSecurity';
 import {
   HISTORY_OP,
   HISTORY_RESULT,
@@ -184,6 +185,22 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
             <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>인증 토큰</span>
             <div className="mono" style={{ color: 'var(--accent-text)', marginTop: 3, fontWeight: 600 }}>
               {agent.token_preview}
+            </div>
+          </div>
+          <div>
+            <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>메인보드 시리얼</span>
+            <div className="mono" style={{ color: 'var(--text-primary)', marginTop: 3, fontWeight: 600 }}>
+              {agent.board_serial || '수집 전 (에이전트 1.1 이상)'}
+            </div>
+          </div>
+          <div>
+            <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>저장장치 정책</span>
+            <div style={{ marginTop: 3 }}>
+              <span className={`badge ${modeClass(agent.usb_mode)}`}>{modeLabel(agent.usb_mode)}</span>
+              <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--text-muted)' }}>
+                {agent.usb_mode_applied === agent.usb_mode ? 'PC 적용 확인' : '적용 대기'}
+                {agent.usb_temp_until ? ` · 임시 허용 ~ ${new Date(agent.usb_temp_until * 1000).toLocaleString('ko-KR')}` : ''}
+              </span>
             </div>
           </div>
           <div>

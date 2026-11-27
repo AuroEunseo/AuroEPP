@@ -42,6 +42,13 @@ export interface Agent {
   upd_ts?: number;
   usb_storage_blocked?: boolean;
   usb_storage_applied?: boolean | null;
+  /** 저장장치 정책 (allow · readonly · block) 과 에이전트가 적용을 확인한 정책 */
+  usb_mode?: 'allow' | 'readonly' | 'block';
+  usb_mode_applied?: 'allow' | 'readonly' | 'block' | null;
+  /** 임시 허용 종료 시각 (없으면 null) */
+  usb_temp_until?: number | null;
+  /** 메인보드 시리얼 ('미기록' = 제조사가 기록하지 않음) */
+  board_serial?: string;
 }
 
 export interface PolicyItem {
@@ -191,6 +198,7 @@ export type MenuKey =
   | 'policy-registry'
   | 'policy-rules'
   | 'device-usb-policy'
+  | 'device-file-logs'
   | 'programs'
   | 'logs'
   | 'logs-filtered'

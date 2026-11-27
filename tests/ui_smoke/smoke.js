@@ -42,11 +42,14 @@ const norm = (t) =>
     [sub('관리중 PC'), 'pcs_managed'],
     [sub('승인 대기 PC'), 'pcs_pending'],
     [sub('거부 PC'), 'pcs_rejected'],
-    [sub('레지스트리 정책 관리'), 'policy_registry'],
+    [sub('레지스트리 정책'), 'policy_registry'],
     [sub('Windows 업데이트 규칙'), 'policy_rules'],
+    [sub('저장장치 정책'), 'device_storage'],
+    [sub('파일 반출 기록'), 'device_logs'],
     [top('프로그램 관리'), 'programs'],
     [top('알림'), 'notifications'],
     [top('로그 관리'), 'logs'],
+    [sub('필터 로그'), 'logs_filtered'],
     [top('설정'), 'settings'],
   ];
   for (const [sel, key] of menus) {
@@ -67,7 +70,7 @@ const norm = (t) =>
   await p.waitForTimeout(300);
   await shot('pcs_search');
 
-  await p.click(sub('레지스트리 정책 관리'));
+  await p.click(sub('레지스트리 정책'));
   await p.waitForTimeout(400);
   const ringSel = await p.$('select');
   if (ringSel) {

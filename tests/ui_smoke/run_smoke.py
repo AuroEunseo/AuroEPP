@@ -35,9 +35,10 @@ BASELINE = os.path.join(HERE, "baseline.json")
 NPX = "npx.cmd" if os.name == "nt" else "npx"
 
 
-def call(path, body=None, token="", headers=None):
+def call(path, body=None, token="", headers=None, method=None):
     req = urllib.request.Request(
         BASE + path,
+        method=method,
         data=None if body is None else json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "X-Session-Token": token, **(headers or {})},
     )
@@ -93,6 +94,18 @@ def seed(srv_dir):
     # 설치 센터 승인 대기 요청 1건 (합성 PC SYN-2)
     call(f"/api/agent/catalog/{pkg['id']}/request", {"user": "synthetic.user"},
          headers={"X-Machine-ID": "SYN-2", "X-Agent-Token": "tok2" * 8})
+    # 장치 보안 합성 기록: SYN-3 읽기 전용, SYN-1 저장장치 연결·차단·파일 쓰기
+    call("/api/agents/SYN-3/usb-storage", {"mode": "readonly"}, t, method="PUT")
+    call("/api/agents/checkin", {
+        "hostname": "PC-SAMPLE-01", "board_serial": "SYN-BOARD-0001",
+        "endpoint_events": [
+            {"uid": "syn-ev-1", "category": "removable_storage", "event": "connected", "ts": time.time() - 120,
+             "details": {"kind": "usb_disk", "model": "합성 USB 메모리", "serial": "SYN-USB-1", "size_gb": 32, "drives": "E:"}},
+            {"uid": "syn-ev-2", "category": "file_transfer", "event": "write", "ts": time.time() - 60,
+             "details": {"path": "E:\\합성\\report.docx", "file_name": "report.docx", "drive": "E:",
+                         "device": "합성 USB 메모리", "user": "SYN\\user01", "process": "explorer.exe", "count": 2}},
+        ],
+    }, headers={"X-Machine-ID": "SYN-1", "X-Agent-Token": "tok1" * 8})
     call("/api/auth/logout", {}, t)
     # 로그인 시 '콘솔 시작 검색'이 온라인 PC를 대상으로 하도록 마지막 통신 시각을 현재로
     c = sqlite3.connect(os.path.join(srv_dir, "aurora_enterprise.db"))

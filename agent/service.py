@@ -138,6 +138,16 @@ class AuroraAgentService(win32serviceutil.ServiceFramework):
             acl.harden_data_dir()  # 데이터 폴더를 SYSTEM·Administrators 전용으로 (설치 파일 바꿔치기 방지)
         except Exception as e:  # noqa: BLE001
             log.warning("데이터 폴더 권한 점검 실패: %s", e)
+        try:
+            import acl
+            import autostart
+
+            # 로그온 시 트레이 자동 실행 작업을 매번 같은 설정으로 다시 등록 (누락·설정 변경 복구)
+            warn = autostart.ensure_tray_task()
+            if warn:
+                acl.LAST_WARNINGS.append(warn)
+        except Exception as e:  # noqa: BLE001
+            log.warning("트레이 자동 시작 작업 확인 실패: %s", e)
         servicemanager.LogMsg(
             servicemanager.EVENTLOG_INFORMATION_TYPE,
             servicemanager.PYS_SERVICE_STARTED,

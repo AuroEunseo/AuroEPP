@@ -756,7 +756,16 @@ def on_command_expired(db: Session, cmd: AgentCommand) -> None:
 
 
 def cleanup(db: Session) -> None:
-    cutoff = time.time() - DEPLOY_KEEP_DAYS * 86400
+    now = time.time()
+    # PC에 전달된 뒤 응답이 끊긴 작업 (에이전트 재시작·PC 종료 등)은 설치 제한 시간 + 30분이 지나면 실패 처리
+    stuck = db.query(PackageDeployment).filter(
+        PackageDeployment.status.in_(("sent", "downloading", "installing", "uninstalling"))).all()
+    for d in stuck:
+        limit = ((d.package.timeout_min if d.package else 30) or 30) * 60 + 1800
+        if (d.updated_at or 0) < now - limit:
+            d.status, d.updated_at, d.command_id = "failed", now, None
+            d.message = "에이전트 응답이 없어 실패로 처리 (PC 종료·서비스 재시작 등). 다시 배포하세요."
+    cutoff = now - DEPLOY_KEEP_DAYS * 86400
     # 보관 기간 동안 처리되지 않은 셀프 설치 요청은 자동 거절
     for d in db.query(PackageDeployment).filter(PackageDeployment.status == "requested",
                                                   PackageDeployment.created_at < cutoff).all():

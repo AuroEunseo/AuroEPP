@@ -306,7 +306,9 @@ ipcMain.handle('get-state', async () => {
   const config = readServerConfig();
   const serviceStatus = await checkServiceStatus();
   const serverReachable = await pingServer(config.server_ip, config.server_port);
-  return { identity, config, serviceStatus, serverReachable };
+  // 서비스가 기록하는 보안 정책 상태 (저장장치 정책 등)
+  const status = readJsonSafe(path.join(DATA_DIR, 'agent_status.json'), {});
+  return { identity, config, serviceStatus, serverReachable, storageMode: status.storage_mode || '' };
 });
 
 ipcMain.handle('get-tasks', () => readTasks().tasks);
@@ -489,6 +491,12 @@ function refreshTasks() {
       tray.displayBalloon({
         title: t.ok ? '프로그램 작업 완료' : '프로그램 작업 실패',
         content: `${t.title}${t.detail ? `\n${t.detail}` : ''}`.slice(0, 250),
+      });
+    } else if (t.kind === 'security') {
+      tray.displayBalloon({
+        title: '회사 보안 정책 안내',
+        content: `${t.title}${t.detail ? `\n${t.detail}` : ''}`.slice(0, 250),
+        iconType: 'warning',
       });
     }
   }

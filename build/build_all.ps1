@@ -29,6 +29,10 @@ pyinstaller --noconfirm --onefile --clean `
     --hidden-import "win32timezone" `
     --hidden-import "acl" `
     --hidden-import "win32security" `
+    --hidden-import "win32evtlog" `
+    --hidden-import "endpoint_telemetry" `
+    --hidden-import "dlp_audit" `
+    --hidden-import "autostart" `
     "$Root\agent\service.py"
 
 Write-Host "=== 빌드 완료! dist 폴더를 확인하세요 ===" -ForegroundColor Green

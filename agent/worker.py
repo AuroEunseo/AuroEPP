@@ -21,6 +21,7 @@ from identity import wait_for_approval, get_os_info, get_or_create_identity
 from task_status import TaskBoard
 import pkg_engine
 import endpoint_telemetry
+import dlp_audit
 from wua_engine import (
     NOWIN,
     apply_registry_item,
@@ -30,7 +31,7 @@ from wua_engine import (
     enforce_updates,
 )
 
-AGENT_VER = "1.0.4"  # electron-agent/package.json 의 version 과 맞춰 관리
+AGENT_VER = "1.1.0"  # electron-agent/package.json 의 version 과 맞춰 관리
 CHECKIN_INTERVAL = 20
 # Windows Update 검색은 무거운 작업(CPU·네트워크)이라 주기적으로 하지 않는다.
 # 검색 시점: ① 콘솔이 요청할 때(콘솔 첫 접속 시 자동 1회, [업데이트 다시 검색] 버튼, PC별 [즉시 스캔])
@@ -39,6 +40,11 @@ CHECKIN_INTERVAL = 20
 REPORT_HISTORY_MAX = 500      # 업데이트 조회 시 최근 이력을 서버에 대조 보고
 FULL_HISTORY_MAX = 500        # 상세 조회 요청 시 보고하는 최대 이력 건수
 REG_HISTORY_FILE = os.path.join(DATA_DIR, "registry_history.json")
+CMD_SEEN_FILE = os.path.join(DATA_DIR, "cmd_seen.json")  # 이미 실행한 명령 ID (재전달 시 중복 실행 방지)
+STATUS_FILE = os.path.join(DATA_DIR, "agent_status.json")  # 에이전트 앱 표시용 상태
+GUARD_INTERVAL = 6 * 3600   # KB 차단 규칙 재확인 주기 (새로 나타난 업데이트도 숨김)
+POLICY_RETRY_SEC = 600       # 레지스트리 정책 적용 실패 시 재시도 간격
+FILE_AUDIT_INTERVAL = 15     # 파일 반출 기록 수집 주기
 REG_HISTORY_KEEP = 200
 
 # 트레이 '진행 중인 작업'에 보여줄 Windows 업데이트 작업 이름 (이력 조회는 표시하지 않음)
@@ -106,7 +112,11 @@ class AgentWorker:
         self.software_dirty = True  # 설치 프로그램 목록을 다음 체크인 때 보고할지
         self.pending_progress: list[dict] = []  # 전송 실패한 배포 결과 (다음 체크인 전에 재전송)
         self.pending_endpoint_events: list[dict] = []
-        self.usb_policy_state: bool | None = None
+        self.storage_mode: str | None = None  # 마지막으로 적용에 성공한 저장장치 정책 (allow/readonly/block)
+        self.seen_cmds: list[str] = self._load_seen_cmds()
+        self.pending_acks: list[str] = []
+        self.storage_fail = {"mode": None, "ts": 0.0, "msg": ""}  # 저장장치 정책 적용 실패 시 재시도 간격 조절
+        self.last_guard = time.time()
         # 서비스 시작 시 데이터 폴더 권한 점검에서 발견한 경고 → 첫 체크인 때 콘솔 알림으로 보고
         try:
             import acl
@@ -181,9 +191,22 @@ class AgentWorker:
                     merged_map[r["kb"]] = r["action"]
                 merged_rules = [{"kb": k, "action": v} for k, v in merged_map.items()]
 
-                # 규칙 적용(숨김/해제/설치)은 '규칙 변경'·'설치 명령'일 때만. 단순 검색(scan)·이력 요청은 검색만 수행
+                # 규칙 적용: 규칙 변경·설치 명령은 전체 규칙(설치 포함),
+                # 검색·정기 확인은 차단/허용만 다시 적용 (규칙 이후 새로 나타난 업데이트도 숨김)
                 if kind in ("rules", "install_all", "single_kb") and (merged_rules or kind == "install_all"):
                     msgs = enforce_updates(merged_rules, install_all=(kind == "install_all"))
+                elif kind in ("scan", "guard"):
+                    guard_rules = [r for r in merged_rules if r["action"] in ("block", "allow")]
+                    if any(r["action"] == "block" for r in guard_rules):
+                        msgs = enforce_updates(guard_rules, install_all=False)
+                if kind == "guard":
+                    # 정기 확인은 숨김 처리한 것이 있을 때만 보고하고 검색 결과는 올리지 않는다
+                    msgs = [m for m in msgs if m]
+                    if msgs:
+                        with self.lock:
+                            for m in msgs:
+                                self.cmd_results.append({"type": "update", "ok": True, "out": f"[정기 차단 확인] {m}"})
+                    continue
 
                 scan_data = scan_updates()
                 all_hist = scan_data.get("hist", [])
@@ -267,7 +290,20 @@ class AgentWorker:
         except Exception:
             pass
 
-        return {"mac_addr": mac_addr, "cpu_info": cpu_info, "ram_gb": ram_gb}
+        # 4. 메인보드 시리얼 (자산 식별용, 제조사가 기록하지 않은 PC는 빈 값)
+        board_serial = ""
+        if sys.platform == "win32":
+            try:
+                p = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                     "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-CimInstance Win32_BaseBoard).SerialNumber"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, creationflags=NOWIN,
+                )
+                board_serial = (p.stdout or "").strip().splitlines()[0].strip()[:128] if p.stdout.strip() else ""
+            except Exception:
+                pass
+
+        return {"mac_addr": mac_addr, "cpu_info": cpu_info, "ram_gb": ram_gb, "board_serial": board_serial}
 
     def _enqueue_job(self, kind: str, rules: list[dict] = None):
         # 단순 검색은 이미 작업 중이거나 대기 중이면 생략 (작업 끝에 어차피 검색 결과를 보고함)
@@ -285,21 +321,113 @@ class AgentWorker:
         """
         self.wake_event.set()
 
+    # ------------------------------------------------------------------
+    # 장치 보안 (저장장치 정책 · 연결 기록 · 파일 반출 기록)
+    # ------------------------------------------------------------------
     def _queue_endpoint_events(self, events: list[dict]):
         if not events:
             return
+        # 차단/읽기 전용 정책 중에 새로 연결된 저장장치는 바로 처리하고, 처리 결과도 기록으로 남긴다
+        mode = self.storage_mode
+        arrived = [e["details"] for e in events
+                   if e.get("category") == "removable_storage" and e.get("event") == "connected"]
+        if arrived and mode in ("block", "readonly"):
+            r = endpoint_telemetry.apply_storage_policy(mode, devices=arrived)
+            verb = "blocked" if mode == "block" else "readonly"
+            now = time.time()
+            for d in arrived:
+                events.append({"uid": uuid.uuid4().hex, "category": "removable_storage", "event": verb,
+                               "details": dict(d, result=("ok" if r["ok"] else r["message"][:200])), "ts": now})
+            names = ", ".join((d.get("model") or "저장장치") for d in arrived)[:120]
+            tid = self.tasks.start("security", f"저장장치 {'차단' if mode == 'block' else '읽기 전용'}: {names}")
+            self.tasks.finish(tid, False if mode == "block" else True,
+                              "회사 보안 정책에 따라 사용할 수 없습니다." if mode == "block"
+                              else "회사 보안 정책에 따라 파일을 읽기만 할 수 있습니다 (복사·저장 불가).")
+            if not r["ok"]:
+                with self.lock:
+                    self.cmd_results.append({"type": "usb_storage_policy", "ok": False, "mode": mode,
+                                             "out": r["message"][:250]})
         with self.lock:
             self.pending_endpoint_events.extend(events)
-            self.pending_endpoint_events = self.pending_endpoint_events[-500:]
-        if self.usb_policy_state is True and any(
-            e.get("category") == "removable_storage" and e.get("event") == "connected" for e in events
-        ):
-            ok, message = endpoint_telemetry.apply_usb_storage_policy(True)
-            self.usb_policy_state = True if ok else None
-            if message:
-                with self.lock:
-                    self.cmd_results.append({"type": "usb_storage_policy", "ok": ok, "out": message})
+            self.pending_endpoint_events = self.pending_endpoint_events[-1000:]
         self.sync_once()
+
+    def _file_audit_loop(self):
+        """이동식 저장장치 파일 반출(쓰기·삭제) 기록 수집"""
+        ok, msg = dlp_audit.ensure_audit_policy()
+        if msg:
+            with self.lock:
+                self.cmd_results.append({"type": "dlp_audit", "ok": ok, "out": msg[:250]})
+        while not self.stop_event.is_set():
+            if self.stop_event.wait(FILE_AUDIT_INTERVAL):
+                break
+            events = dlp_audit.collect_file_events(endpoint_telemetry.current_storage_snapshot())
+            if events:
+                with self.lock:
+                    self.pending_endpoint_events.extend(events)
+                    self.pending_endpoint_events = self.pending_endpoint_events[-1000:]
+                self.sync_once()
+
+    def _apply_storage_mode(self, mode: str):
+        """정책 적용. 실패하면 10분 뒤 다시 시도하고, 같은 실패는 한 번만 보고한다"""
+        if sys.platform != "win32":
+            self.storage_mode = mode
+            return
+        f = self.storage_fail
+        if f["mode"] == mode and time.time() - f["ts"] < POLICY_RETRY_SEC:
+            return
+        r = endpoint_telemetry.apply_storage_policy(mode)
+        self.storage_mode = mode if r["ok"] else None
+        if r["ok"] or (mode, r["message"]) != (f["mode"], f["msg"]):
+            with self.lock:
+                self.cmd_results.append({"type": "usb_storage_policy", "ok": r["ok"], "mode": mode,
+                                         "out": r["message"][:250]})
+            self.wake_event.set()
+        self.storage_fail = {"mode": None, "ts": 0.0, "msg": ""} if r["ok"] else \
+            {"mode": mode, "ts": time.time(), "msg": r["message"]}
+        self._write_status(storage_mode=mode, storage_ok=r["ok"])
+
+    def _write_status(self, **kv):
+        """에이전트 앱이 읽는 상태 파일 (저장장치 정책 등)"""
+        try:
+            try:
+                with open(STATUS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                data = {}
+            data.update(kv, updated=time.time())
+            tmp = STATUS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, STATUS_FILE)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # 명령 수신 확인 (재전달 시 중복 실행 방지)
+    # ------------------------------------------------------------------
+    def _load_seen_cmds(self) -> list[str]:
+        try:
+            with open(CMD_SEEN_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return [str(x) for x in data][-500:] if isinstance(data, list) else []
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def _mark_cmd_seen(self, cid: str) -> bool:
+        """처음 받은 명령이면 True. 이미 받은 명령이면 False (실행하지 않고 수신 확인만 다시 보냄)"""
+        self.pending_acks.append(cid)
+        if cid in self.seen_cmds:
+            return False
+        self.seen_cmds = (self.seen_cmds + [cid])[-500:]
+        try:
+            tmp = CMD_SEEN_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.seen_cmds, f)
+            os.replace(tmp, CMD_SEEN_FILE)
+        except OSError:
+            pass
+        return True
 
     def _wait(self, timeout: float):
         """timeout 동안 대기하되 서비스 중지 또는 즉시 동기화 요청 시 바로 깨어남"""
@@ -495,6 +623,8 @@ class AgentWorker:
         threading.Thread(target=self._bg_worker, daemon=True).start()
         threading.Thread(target=self._pkg_worker, daemon=True).start()
         endpoint_telemetry.start_event_monitor(self.stop_event, self._queue_endpoint_events)
+        if sys.platform == "win32":
+            threading.Thread(target=self._file_audit_loop, name="AuroEPP-FileAudit", daemon=True).start()
         hw_specs = self.get_hardware_specs()
         log.info("에이전트 시작 (버전 %s, 서버 %s, 부팅 시각 %s)", AGENT_VER, load_server_url(),
                  time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(get_boot_ts() or 0)))
@@ -509,6 +639,7 @@ class AgentWorker:
             fail_count = 0
 
             applied_hash = ""
+            policy_fail = {"hash": "", "ts": 0.0, "msg": ""}  # 정책 적용 실패 시 재시도 간격 조절
             seen_rules_hash = None  # 첫 체크인 응답 값으로 초기화만 하고 검색하지 않음
             hotfix = ""
 
@@ -526,7 +657,8 @@ class AgentWorker:
                         self.cmd_results.clear()
 
                     reg_payload = list(self.pending_reg_changes)
-                    endpoint_payload = list(self.pending_endpoint_events)[:100]
+                    endpoint_payload = list(self.pending_endpoint_events)[:200]
+                    ack_payload = list(dict.fromkeys(self.pending_acks))
 
                 self._flush_progress()
                 software_payload = None
@@ -557,6 +689,9 @@ class AgentWorker:
                     "boot_ts": get_boot_ts(),
                     "service_started_at": self.service_started_at,
                     "first_checkin": self.first_checkin,
+                    "board_serial": hw_specs.get("board_serial", ""),
+                    "ack_supported": True,
+                    "acks": ack_payload,
                 }
                 if report_payload:
                     body["updates"] = report_payload["updates"]
@@ -605,27 +740,27 @@ class AgentWorker:
                         self._mark_reg_changes_sent(sent)
 
                     if endpoint_payload:
-                        sent_keys = {(x.get("category"), x.get("event"), x.get("ts"),
-                                      json.dumps(x.get("details", {}), sort_keys=True)) for x in endpoint_payload}
+                        sent_ids = {id(x) for x in endpoint_payload}
                         with self.lock:
-                            self.pending_endpoint_events = [x for x in self.pending_endpoint_events if
-                                (x.get("category"), x.get("event"), x.get("ts"),
-                                 json.dumps(x.get("details", {}), sort_keys=True)) not in sent_keys]
-
-                    desired_usb_block = bool(res.get("usb_storage_blocked", False))
-                    if desired_usb_block != self.usb_policy_state:
-                        ok, message = endpoint_telemetry.apply_usb_storage_policy(desired_usb_block)
-                        self.usb_policy_state = desired_usb_block if ok else None
+                            self.pending_endpoint_events = [x for x in self.pending_endpoint_events
+                                                            if id(x) not in sent_ids]
+                    if ack_payload:
                         with self.lock:
-                            self.cmd_results.append({"type": "usb_storage_policy", "ok": ok,
-                                                     "out": message or "USB 저장장치 정책 상태 확인 완료"})
-                        self.wake_event.set()
+                            self.pending_acks = [c for c in self.pending_acks if c not in set(ack_payload)]
 
-                    # Process server commands
+                    # 저장장치 정책 (허용 / 읽기 전용 / 차단) — 이전 서버는 차단 여부만 보냄
+                    desired_mode = res.get("usb_mode") or ("block" if res.get("usb_storage_blocked") else "allow")
+                    if desired_mode != self.storage_mode:
+                        self._apply_storage_mode(desired_mode)
+
+                    # 서버 명령 처리 (같은 명령이 다시 와도 한 번만 실행하고 수신 확인만 다시 보냄)
                     for cmd in res.get("commands", []):
+                        key = cmd.get("key")  # 수신 확인을 지원하는 서버만 보냄
+                        if key and not self._mark_cmd_seen(str(key)):
+                            log.info("이미 실행한 명령 재수신 → 실행 생략 (%s)", key)
+                            continue
                         self._run_command(cmd)
-                    # 즉시 실행된 명령(롤백·재부팅 등)의 결과를 다음 주기까지 기다리지 않고 바로 보고
-                    if res.get("commands"):
+                    if res.get("commands") or self.pending_acks:
                         self.wake_event.set()
 
                     # Sync update list on rule change or periodic interval
@@ -635,10 +770,16 @@ class AgentWorker:
                     elif res.get("rules_hash") != seen_rules_hash:
                         seen_rules_hash = res.get("rules_hash")
                         self._enqueue_job("rules")
+                    if time.time() - self.last_guard > GUARD_INTERVAL:
+                        self.last_guard = time.time()
+                        if any(r.get("action") == "block" for r in self.global_rules):
+                            self._enqueue_job("guard")
 
                     # Apply registry policy
                     pol = res.get("policy", {})
-                    if pol.get("hash") and pol["hash"] != applied_hash:
+                    retry_wait = (pol.get("hash") == policy_fail["hash"]
+                                  and time.time() - policy_fail["ts"] < POLICY_RETRY_SEC)
+                    if pol.get("hash") and pol["hash"] != applied_hash and not retry_wait:
                         errs, changes = [], []
                         for item in pol.get("items", []):
                             err, change = apply_registry_item(item, pol["hash"])
@@ -647,15 +788,20 @@ class AgentWorker:
                             if change:
                                 changes.append(change)
                         self._record_reg_changes(changes)
-                        with self.lock:
-                            self.cmd_results.append({
-                                "type": "policy",
-                                "ok": not errs,
-                                "out": f"{pol['hash']} " + ("; ".join(errs) if errs else f"{len(pol['items'])} items applied"),
-                            })
+                        msg = "; ".join(errs)
+                        # 같은 정책의 같은 오류는 한 번만 보고하고 10분 뒤에 다시 시도 (알림 반복 방지)
+                        if not errs or (pol["hash"], msg) != (policy_fail["hash"], policy_fail["msg"]):
+                            with self.lock:
+                                self.cmd_results.append({
+                                    "type": "policy",
+                                    "ok": not errs,
+                                    "out": f"{pol['hash']} " + (msg if errs else f"{len(pol['items'])} items applied"),
+                                })
                         if not errs:
                             applied_hash = pol["hash"]
+                            policy_fail = {"hash": "", "ts": 0.0, "msg": ""}
                             continue
+                        policy_fail = {"hash": pol["hash"], "ts": time.time(), "msg": msg}
 
                 except urllib.error.HTTPError as e:
                     self._restore_unsent(report_payload, results_payload)

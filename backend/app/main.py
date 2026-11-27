@@ -14,6 +14,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -93,6 +94,42 @@ def _update_event_time(item: dict, fallback: float) -> float:
         return datetime.fromisoformat(str(item.get("date") or "")).timestamp()
     except (ValueError, OSError):
         return fallback
+
+
+USB_MODES = ("allow", "readonly", "block")
+USB_MODE_LABEL = {"allow": "허용", "readonly": "읽기 전용", "block": "차단"}
+BOARD_SERIAL_PLACEHOLDERS = {"", "DEFAULT STRING", "TO BE FILLED BY O.E.M.", "NONE", "N/A", "NOT APPLICABLE",
+                             "BASE BOARD SERIAL NUMBER", "SYSTEM SERIAL NUMBER", "0", "00000000", "123456789"}
+COMMAND_ACK_RESEND_SEC = 90  # 수신 확인이 없는 명령은 이 시간 뒤 다시 전달 (에이전트가 중복 실행을 막음)
+
+
+def command_key(c: AgentCommand) -> str:
+    """명령 고유 키 (SQLite 는 삭제된 ID 를 다시 쓸 수 있으므로 생성 시각과 함께 사용)"""
+    return f"{c.id}:{int((c.created_at or 0) * 1000)}"
+
+
+def effective_usb_mode(a: Agent) -> str:
+    """저장장치 정책 (이전 버전에서 차단만 설정한 PC는 '차단'으로 간주)"""
+    if a.usb_mode in USB_MODES:
+        return a.usb_mode
+    return "block" if a.usb_storage_blocked else "allow"
+
+
+def set_usb_mode(a: Agent, mode: str) -> None:
+    a.usb_mode = mode
+    a.usb_storage_blocked = mode == "block"  # 이전 버전 에이전트 호환
+
+
+def notify_console_once(db: Session, level: str, category: str, title: str, message: str = "",
+                        machine_id: str = "", within_sec: int = 600) -> None:
+    """같은 제목의 알림이 최근(within_sec) 이미 있으면 다시 만들지 않는다 (반복 알림 방지)"""
+    recent = (
+        db.query(Notification.id)
+        .filter(Notification.title == title, Notification.ts > time.time() - within_sec)
+        .first()
+    )
+    if not recent:
+        notify_console(db, level, category, title, message, machine_id)
 
 
 def notify_console(db: Session, level: str, category: str, title: str, message: str = "", machine_id: str = ""):
@@ -210,7 +247,8 @@ def cleanup_old_records():
         )
         for c in expired:
             host = c.agent.hostname if c.agent else c.machine_id
-            log_event(db, host, f"대기 명령 만료 [{c.cmd_type}] ({COMMAND_KEEP_DAYS}일 동안 PC가 켜지지 않음)")
+            reason = "PC가 켜지지 않음" if c.status == "queued" else "에이전트 수신 확인 없음"
+            log_event(db, host, f"대기 명령 만료 [{c.cmd_type}] ({COMMAND_KEEP_DAYS}일 동안 {reason})")
             packages.on_command_expired(db, c)
             db.delete(c)
         packages.cleanup(db)
@@ -271,7 +309,17 @@ def _presence_worker():
                     )
                     log_event(db, a.hostname, f"재부팅 후 {mins}분 동안 재연결 없음")
                     a.reconnect_watch_until = None  # 알림은 1회만, since 는 유지해 늦은 재연결도 감지
+                # 저장장치 임시 허용 기간이 끝난 PC는 이전 정책으로 복귀
+                expired_temp = db.query(Agent).filter(Agent.usb_temp_until.isnot(None),
+                                                      Agent.usb_temp_until < now).all()
+                for a in expired_temp:
+                    prev = a.usb_temp_prev if a.usb_temp_prev in USB_MODES else "block"
+                    set_usb_mode(a, prev)
+                    a.usb_temp_until, a.usb_temp_prev = None, ""
+                    log_event(db, "console", f"저장장치 임시 허용 종료 → '{USB_MODE_LABEL[prev]}' 복귀: {a.hostname}")
                 db.commit()
+                for a in expired_temp:
+                    notify_agent_realtime(a.machine_id, "policy")
         except Exception:
             pass
 
@@ -431,7 +479,20 @@ def register_agent(req: RegisterRequest, request: Request, db: Session = Depends
             db.commit()
             return {"status": "pending", "message": "콘솔 관리자의 승인을 기다리는 중입니다."}
 
-        was_active = agent.status == "active"
+        if agent.status == "active":
+            # 활성 PC의 토큰은 등록 요청만으로 바꾸지 않는다 (토큰 소유 증명 없이 관리 상태를 뺏기지 않도록)
+            # PC 재설치 등 정상적인 경우: 관리자가 콘솔에서 [토큰 폐기] 후 다시 승인
+            log_event(db, req.hostname, f"활성 PC에 다른 토큰으로 등록 요청 거부 (요청 IP {ip})")
+            notify_console_once(
+                db, "warn", "security", f"다른 토큰으로 등록 시도: {agent.hostname}",
+                f"이미 관리 중인 PC(machine_id 동일)에 다른 인증 토큰으로 등록 요청이 들어왔습니다 (요청 IP {ip}). "
+                "에이전트를 다시 설치한 경우라면 PC 상세에서 [토큰 폐기] 후 승인하세요. 아니라면 무시하세요.",
+                agent.machine_id, within_sec=3600,
+            )
+            db.commit()
+            raise HTTPException(status_code=409, detail="이미 다른 토큰으로 등록된 PC입니다. 관리자에게 토큰 폐기를 요청하세요.")
+
+        was_active = False
         agent.hostname = req.hostname
         agent.os_name = req.os_name
         agent.os_build = req.os_build
@@ -584,6 +645,52 @@ RESULT_TITLE = {
 }
 
 
+ENDPOINT_CATEGORIES = {"network", "removable_storage", "file_transfer"}
+
+
+def _store_endpoint_events(db: Session, agent: Agent, items: list, now: float) -> None:
+    """장치·네트워크·파일 반출 기록 저장 (재전송된 같은 기록은 한 번만)"""
+    uids = [str(i.get("uid"))[:40] for i in items if isinstance(i, dict) and i.get("uid")]
+    seen = set()
+    if uids:
+        seen = {r[0] for r in db.query(EndpointLog.event_uid).filter(
+            EndpointLog.machine_id == agent.machine_id, EndpointLog.event_uid.in_(uids)).all()}
+    blocked = []
+    writes = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        category = str(item.get("category") or "")[:32]
+        event = str(item.get("event") or "")[:32]
+        if category not in ENDPOINT_CATEGORIES or not event:
+            continue
+        uid = str(item.get("uid") or "")[:40] or None
+        if uid and uid in seen:
+            continue
+        if uid:
+            seen.add(uid)
+        details = item.get("details") if isinstance(item.get("details"), dict) else {}
+        try:
+            ts = float(item.get("ts") or now)
+        except (TypeError, ValueError):
+            ts = now
+        db.add(EndpointLog(
+            machine_id=agent.machine_id, hostname=agent.hostname, category=category, event=event,
+            event_uid=uid, details_json=json.dumps(details, ensure_ascii=False)[:4000], occurred_at=ts,
+        ))
+        if category == "removable_storage" and event == "blocked":
+            blocked.append(str(details.get("model") or "저장장치"))
+        if category == "file_transfer" and event == "write":
+            writes += int(details.get("count") or 1)
+    if blocked:
+        notify_console_once(
+            db, "warn", "security", f"저장장치 차단: {agent.hostname}",
+            f"차단 정책이 적용된 PC에 저장장치가 연결되어 차단했습니다: {', '.join(blocked[:3])}", agent.machine_id,
+        )
+    if writes:
+        log_event(db, agent.hostname, f"이동식 저장장치 파일 쓰기 {writes}건 기록 (장치 보안 › 파일 반출 기록)")
+
+
 @app.post("/api/agents/checkin", dependencies=[Depends(require_ready)])
 def agent_checkin(
     req: CheckinRequest,
@@ -620,24 +727,22 @@ def agent_checkin(
         agent.software_json = json.dumps(req.software[:3000], ensure_ascii=False)
         agent.software_ts = now
 
-    for item in req.endpoint_events[:100]:
-        category = str(item.get("category") or "")[:32]
-        event = str(item.get("event") or "")[:32]
-        if category not in {"network", "removable_storage"} or not event:
-            continue
-        details = item.get("details") if isinstance(item.get("details"), dict) else {}
-        db.add(EndpointLog(
-            machine_id=agent.machine_id, hostname=agent.hostname, category=category,
-            event=event, details_json=json.dumps(details, ensure_ascii=False)[:4000],
-            occurred_at=float(item.get("ts") or now),
-        ))
+    serial = (req.board_serial or "").strip()[:128]
+    if serial and serial.upper() not in BOARD_SERIAL_PLACEHOLDERS:
+        agent.board_serial = serial
+    elif serial and not agent.board_serial:
+        agent.board_serial = "미기록"  # 제조사가 메인보드 시리얼을 기록하지 않은 PC
+
+    _store_endpoint_events(db, agent, req.endpoint_events[:300], now)
 
     for r in req.results:
         rtype = str(r.get("type"))
         ok = bool(r.get("ok"))
         out = str(r.get("out", ""))
         if rtype == "usb_storage_policy":
-            agent.usb_storage_applied = bool(agent.usb_storage_blocked) if ok else None
+            mode = str(r.get("mode") or ("block" if agent.usb_storage_blocked else "allow"))
+            agent.usb_mode_applied = mode if ok else None
+            agent.usb_storage_applied = (mode == "block") if ok else None
         log_event(db, agent.hostname, f"{'OK' if ok else 'FAIL'} [{rtype}]: {out}")
 
         if rtype == "reg_rollback" and r.get("ref"):
@@ -707,14 +812,36 @@ def agent_checkin(
         agent.hist_json = json.dumps(_merge_history(stored, req.history[:30], replace=False), ensure_ascii=False)
         agent.hist_ts = now
 
+    # 수신 확인된 명령은 대기열에서 삭제
+    if req.ack_supported and req.acks:
+        acked = {str(k) for k in req.acks[:500]}
+        for c in db.query(AgentCommand).filter(AgentCommand.machine_id == agent.machine_id,
+                                               AgentCommand.status == "delivered").all():
+            if command_key(c) in acked:
+                db.delete(c)
+
     # 대기열 명령 전달 (오프라인 중 쌓인 명령은 부팅 후 첫 체크인에서 바로 전달)
+    # 수신 확인을 지원하는 에이전트는 확인이 올 때까지 기록을 남기고, 확인이 없으면 다시 전달한다
     queued_cmds = (
         db.query(AgentCommand)
         .filter(AgentCommand.machine_id == agent.machine_id, AgentCommand.status == "queued")
         .order_by(AgentCommand.id.asc())
         .all()
     )
+    resend = []
+    if req.ack_supported:
+        resend = (
+            db.query(AgentCommand)
+            .filter(AgentCommand.machine_id == agent.machine_id, AgentCommand.status == "delivered",
+                    AgentCommand.delivered_at < now - COMMAND_ACK_RESEND_SEC)
+            .order_by(AgentCommand.id.asc())
+            .all()
+        )
     commands_out = []
+    for c in resend:
+        commands_out.append({"id": c.id, "key": command_key(c), "type": c.cmd_type,
+                             "payload": json.loads(c.payload_json or "{}")})
+        c.delivered_at = now
     for c in queued_cmds:
         waited = now - (c.created_at or now)
         if c.cmd_type == "reboot" and agent.boot_ts and agent.boot_ts > (c.created_at or 0):
@@ -722,14 +849,18 @@ def agent_checkin(
             log_event(db, agent.hostname, "대기 중이던 재부팅 명령 생략 (명령 이후 이미 부팅됨)")
             db.delete(c)
             continue
-        commands_out.append({"id": c.id, "type": c.cmd_type, "payload": json.loads(c.payload_json or "{}")})
+        commands_out.append({"id": c.id, "key": command_key(c), "type": c.cmd_type,
+                             "payload": json.loads(c.payload_json or "{}")})
         packages.on_command_delivered(db, c)
         if waited > ONLINE_WINDOW_SEC:
             log_event(db, agent.hostname, f"대기 명령 전달 [{c.cmd_type}] (보관 {_fmt_duration(waited)} 후 적용)")
         if c.cmd_type == "reboot":
             agent.reconnect_watch_since = now
             agent.reconnect_watch_until = now + RECONNECT_WATCH_SEC
-        db.delete(c)
+        if req.ack_supported:
+            c.status, c.delivered_at = "delivered", now
+        else:
+            db.delete(c)
 
     pol_row = db.query(Policy).filter(Policy.ring == agent.ring).first()
     pol_items = json.loads(pol_row.items_json) if pol_row else []
@@ -746,7 +877,8 @@ def agent_checkin(
         "rules": rules_out,
         "rules_hash": policy_hash(rules_out),
         "commands": commands_out,
-        "usb_storage_blocked": bool(agent.usb_storage_blocked),
+        "usb_storage_blocked": effective_usb_mode(agent) == "block",
+        "usb_mode": effective_usb_mode(agent),
         "signing_pubkey": packages.public_key_b64(),
     }
 
@@ -1067,11 +1199,15 @@ def _serialize_agent(a: Agent, pol_dict: dict, now: float) -> dict:
         "upd_ts": a.upd_ts,
         # 이력 본문은 상세 모달(/api/agents/{id}/detail)에서만 조회
         "hist_count": len(json.loads(a.hist_json or "[]")),
-        "queued_count": len(a.commands),
+        "queued_count": sum(1 for c in a.commands if c.status == "queued"),
         "boot_ts": a.boot_ts,
         "reconnect_waiting": bool(a.reconnect_watch_since),
-        "usb_storage_blocked": bool(a.usb_storage_blocked),
+        "usb_storage_blocked": effective_usb_mode(a) == "block",
         "usb_storage_applied": a.usb_storage_applied,
+        "usb_mode": effective_usb_mode(a),
+        "usb_mode_applied": a.usb_mode_applied,
+        "usb_temp_until": a.usb_temp_until,
+        "board_serial": a.board_serial or "",
     }
 
 
@@ -1178,7 +1314,7 @@ def agent_detail(machine_id: str, db: Session = Depends(get_db)):
                 "id": c.id, "type": c.cmd_type, "label": CMD_LABEL.get(c.cmd_type, c.cmd_type),
                 "payload": json.loads(c.payload_json or "{}"), "created_at": c.created_at,
             }
-            for c in sorted(agent.commands, key=lambda x: x.id)
+            for c in sorted(agent.commands, key=lambda x: x.id) if c.status == "queued"
         ],
         "deployments": packages.agent_deployments(db, machine_id),
         "registry_changes": [
@@ -1279,7 +1415,7 @@ def cancel_queued_command(machine_id: str, command_id: int, db: Session = Depend
     c = db.query(AgentCommand).filter(
         AgentCommand.id == command_id, AgentCommand.machine_id == machine_id
     ).first()
-    if not c:
+    if not c or c.status != "queued":
         raise HTTPException(status_code=404, detail="이미 전달되었거나 존재하지 않는 명령입니다.")
     if c.cmd_type == "reg_rollback":
         ref = json.loads(c.payload_json or "{}").get("ref")
@@ -1552,21 +1688,38 @@ def dispatch_commands(req: CommandRequest, db: Session = Depends(get_db)):
 
 
 @app.put("/api/agents/{machine_id}/usb-storage", dependencies=ADMIN_DEPS)
-def set_usb_storage_policy(machine_id: str, req: UsbStoragePolicyRequest, db: Session = Depends(get_db)):
-    """선택한 PC 한 대의 USB 대용량 저장장치 접근을 허용/차단한다."""
+def set_usb_storage_policy(machine_id: str, req: UsbStoragePolicyRequest, db: Session = Depends(get_db),
+                           actor: dict = Depends(verify_admin)):
+    """선택한 PC의 저장장치 정책 변경: 허용 / 읽기 전용 / 차단 (허용은 기간 지정 시 임시 허용)"""
     agent = _get_agent_or_404(db, machine_id)
-    agent.usb_storage_blocked = req.blocked
-    action = "차단" if req.blocked else "허용"
-    log_event(db, "console", f"USB 대용량 저장장치 {action} 설정 → {agent.hostname}")
+    mode = req.mode or ("block" if req.blocked else "allow" if req.blocked is not None else "")
+    if mode not in USB_MODES:
+        raise HTTPException(status_code=400, detail="정책은 allow / readonly / block 중 하나여야 합니다.")
+    before = effective_usb_mode(agent)
+    minutes = int(req.minutes or 0)
+    if minutes and mode != "allow":
+        raise HTTPException(status_code=400, detail="기간 지정은 '임시 허용'에만 사용할 수 있습니다.")
+    if minutes and not 5 <= minutes <= 7 * 24 * 60:
+        raise HTTPException(status_code=400, detail="임시 허용 기간은 5분 ~ 7일 사이로 지정하세요.")
+    if minutes:
+        # 이미 임시 허용 중이면 원래 정책을 유지한 채 기간만 바꾼다
+        agent.usb_temp_prev = agent.usb_temp_prev if agent.usb_temp_until else before
+        agent.usb_temp_until = time.time() + minutes * 60
+    else:
+        agent.usb_temp_until, agent.usb_temp_prev = None, ""
+    set_usb_mode(agent, mode)
+    agent.usb_mode_applied = None if mode != agent.usb_mode_applied else agent.usb_mode_applied
+    label = USB_MODE_LABEL[mode] + (f" ({minutes}분 임시)" if minutes else "")
+    log_event(db, "console", f"저장장치 정책 '{label}' 설정 → {agent.hostname} (by {actor['username']})")
     db.commit()
     notify_agent_realtime(machine_id, "policy")
-    return {"ok": True, "blocked": agent.usb_storage_blocked}
+    return {"ok": True, "mode": mode, "blocked": mode == "block", "temp_until": agent.usb_temp_until}
 
 
 @app.get("/api/endpoint-logs", dependencies=ADMIN_DEPS)
 def list_endpoint_logs(category: str = "", machine_id: str = "", limit: int = 500, db: Session = Depends(get_db)):
     q = db.query(EndpointLog)
-    if category in {"network", "removable_storage"}:
+    if category in ENDPOINT_CATEGORIES:
         q = q.filter(EndpointLog.category == category)
     if machine_id:
         q = q.filter(EndpointLog.machine_id == machine_id)
@@ -1575,6 +1728,38 @@ def list_endpoint_logs(category: str = "", machine_id: str = "", limit: int = 50
                        "category": r.category, "event": r.event,
                        "details": json.loads(r.details_json or "{}"), "ts": r.occurred_at} for r in rows],
             "retention_days": 30}
+
+
+@app.get("/api/device-security/summary", dependencies=ADMIN_DEPS)
+def device_security_summary(db: Session = Depends(get_db)):
+    """장치 보안 요약: 정책별 PC 수, 최근 24시간·7일 저장장치 연결/차단/파일 쓰기 건수"""
+    now = time.time()
+    agents = db.query(Agent).filter(Agent.status == "active").all()
+    modes = {m: 0 for m in USB_MODES}
+    pending = 0
+    for a in agents:
+        m = effective_usb_mode(a)
+        modes[m] += 1
+        if a.usb_mode_applied != m:
+            pending += 1
+
+    def count(category, event, since):
+        q = db.query(func.count(EndpointLog.id)).filter(EndpointLog.category == category,
+                                                        EndpointLog.occurred_at >= since)
+        if event:
+            q = q.filter(EndpointLog.event == event)
+        return q.scalar() or 0
+
+    out = {}
+    for key, since in (("day", now - 86400), ("week", now - 7 * 86400)):
+        out[key] = {
+            "connected": count("removable_storage", "connected", since),
+            "blocked": count("removable_storage", "blocked", since),
+            "file_writes": count("file_transfer", "write", since),
+            "file_deletes": count("file_transfer", "delete", since),
+        }
+    temp = sum(1 for a in agents if a.usb_temp_until)
+    return {"modes": modes, "pending": pending, "temporary": temp, **out}
 
 
 @app.get("/api/update-history", dependencies=ADMIN_DEPS)

@@ -6,7 +6,7 @@ import logoUrl from '../assets/ac1.png';
 
 const PC_MENUS = ['pcs-managed', 'pcs-pending', 'pcs-rejected'];
 const POLICY_MENUS = ['policy-registry', 'policy-rules'];
-const DEVICE_SECURITY_MENUS = ['device-usb-policy'];
+const DEVICE_SECURITY_MENUS = ['device-usb-policy', 'device-file-logs'];
 const LOG_MENUS = ['logs', 'logs-filtered'];
 
 /** 좌측 고정 사이드바 메뉴 */
@@ -117,7 +117,7 @@ export const Sidebar: React.FC = () => {
           )}
         </div>
 
-        {/* 레지스트리 정책 확인 + 하위 메뉴 */}
+        {/* 정책 배포 (레지스트리 정책 · Windows 업데이트 규칙) */}
         <div>
           <button
             className={`nav-item ${
@@ -132,7 +132,7 @@ export const Sidebar: React.FC = () => {
           >
             <span className="nav-item-left">
               <Shield size={16} />
-              <span>레지스트리 정책 확인</span>
+              <span>정책 배포</span>
             </span>
             {policyMenuOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           </button>
@@ -143,7 +143,7 @@ export const Sidebar: React.FC = () => {
                 className={`nav-sub-item ${activeMenu === 'policy-registry' ? 'active' : ''}`}
                 onClick={() => navigate('policy-registry')}
               >
-                레지스트리 정책 관리
+                레지스트리 정책
               </button>
               <button
                 className={`nav-sub-item ${activeMenu === 'policy-rules' ? 'active' : ''}`}
@@ -169,7 +169,10 @@ export const Sidebar: React.FC = () => {
           </button>
           {deviceMenuOpen && <div className="nav-sub-group">
             <button className={`nav-sub-item ${activeMenu === 'device-usb-policy' ? 'active' : ''}`} onClick={() => navigate('device-usb-policy')}>
-              USB 차단 정책
+              저장장치 정책
+            </button>
+            <button className={`nav-sub-item ${activeMenu === 'device-file-logs' ? 'active' : ''}`} onClick={() => navigate('device-file-logs')}>
+              파일 반출 기록
             </button>
           </div>}
         </div>
