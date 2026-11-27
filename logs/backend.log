@@ -1,1 +1,31 @@
-^C
+INFO:     Will watch for changes in these directories: ['C:\\Users\\김은서\\Desktop\\Project_etc\\PC_Agent\\backend']
+INFO:     Uvicorn running on http://0.0.0.0:1557 (Press CTRL+C to quit)
+INFO:     Started reloader process [27760] using StatReload
+INFO:     Started server process [32092]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+============================================================
+  AURORA Endpoint Control Server 가동됨
+  주소: http://0.0.0.0:1557  (설정: server_config.json)
+  최초 관리자 계정 정보: C:\Users\김은서\Desktop\Project_etc\PC_Agent\backend\initial_admin_password.txt
+============================================================
+INFO:     192.168.56.184:52681 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:52681 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:52683 - "POST /api/agents/register HTTP/1.1" 200 OK
+INFO:     192.168.56.184:62304 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:62304 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:62308 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:62309 - "POST /api/agents/register HTTP/1.1" 200 OK
+INFO:     192.168.56.184:62308 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:62317 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:62317 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:51989 - "POST /api/agents/register HTTP/1.1" 200 OK
+INFO:     192.168.56.184:62317 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:49982 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:49982 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:65246 - "POST /api/agents/register HTTP/1.1" 200 OK
+INFO:     192.168.56.184:49982 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:65248 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:65248 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     192.168.56.184:59594 - "POST /api/agents/register HTTP/1.1" 200 OK
+INFO:     192.168.56.184:59595 - "GET /api/health HTTP/1.1" 200 OK

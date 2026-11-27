@@ -45,6 +45,7 @@ class Agent(Base):
     # 설치된 프로그램 목록 ('프로그램 추가/제거' 기준, 설치 여부 확인용) [{name, version, publisher}]
     software_json = Column(Text, default="[]", server_default="[]")
     software_ts = Column(Float, nullable=True)
+    usb_storage_blocked = Column(Boolean, default=False, server_default="0")
 
     commands = relationship("AgentCommand", back_populates="agent", cascade="all, delete-orphan")
     reg_changes = relationship("RegistryChange", back_populates="agent", cascade="all, delete-orphan")
@@ -170,6 +171,36 @@ class EventLog(Base):
     ts = Column(Float, default=time.time, index=True)
     host = Column(String(128), nullable=False)
     msg = Column(Text, nullable=False)
+
+
+class UpdateObservation(Base):
+    """Windows Update metadata and result snapshots retained for 90 days."""
+    __tablename__ = "update_observations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    event_key = Column(String(64), unique=True, index=True, nullable=False)
+    machine_id = Column(String(64), index=True, nullable=False)
+    hostname = Column(String(128), default="")
+    update_id = Column(String(128), default="", index=True)
+    kb = Column(String(32), default="", index=True)
+    title = Column(String(512), default="")
+    category = Column(String(256), default="")
+    state = Column(String(24), default="available")
+    result_code = Column(Integer, nullable=True)
+    observed_at = Column(Float, default=time.time, index=True)
+
+
+class EndpointLog(Base):
+    """Operational endpoint telemetry retained for 30 days."""
+    __tablename__ = "endpoint_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    machine_id = Column(String(64), index=True, nullable=False)
+    hostname = Column(String(128), default="")
+    category = Column(String(32), index=True, nullable=False)
+    event = Column(String(32), default="")
+    details_json = Column(Text, default="{}")
+    occurred_at = Column(Float, default=time.time, index=True)
 
 
 class AccessLog(Base):

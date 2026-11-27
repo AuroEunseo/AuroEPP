@@ -56,6 +56,7 @@ class CheckinRequest(BaseModel):
     first_checkin: bool = False
     # 설치된 프로그램 목록 (서비스 시작 후 첫 보고, 프로그램 설치/삭제 후, 검색 요청 시에만 전송)
     software: Optional[List[Dict[str, Any]]] = None
+    endpoint_events: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class LoginRequest(BaseModel):
@@ -129,3 +130,7 @@ class SelfInstallRequest(BaseModel):
 
 class RejectRequest(BaseModel):
     reason: str = ""
+
+
+class UsbStoragePolicyRequest(BaseModel):
+    blocked: bool

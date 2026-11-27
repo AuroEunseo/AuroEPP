@@ -1,15 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from PyInstaller.utils.hooks import collect_submodules
 
+ROOT = SPECPATH
+BACKEND_DIR = os.path.join(ROOT, 'backend')
 hiddenimports = ['uvicorn.logging', 'uvicorn.loops', 'uvicorn.loops.auto', 'uvicorn.protocols', 'uvicorn.protocols.http', 'uvicorn.protocols.http.auto', 'uvicorn.lifespan', 'uvicorn.lifespan.on']
 hiddenimports += collect_submodules('app')
 
 
 a = Analysis(
-    ['C:/Users/김은서/Desktop/Project_etc/PC_Agent/build/server_entry.py'],
-    pathex=['C:/Users/김은서/Desktop/Project_etc/PC_Agent/backend'],
+    [os.path.join(ROOT, 'build', 'server_entry.py')],
+    pathex=[BACKEND_DIR],
     binaries=[],
-    datas=[('C:/Users/김은서/Desktop/Project_etc/PC_Agent/backend/static', 'static')],
+    datas=[(os.path.join(BACKEND_DIR, 'static'), 'static')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

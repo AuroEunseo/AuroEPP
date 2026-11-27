@@ -9,6 +9,7 @@ import winreg
 import subprocess
 import threading
 import time
+from datetime import datetime
 import urllib.error
 import urllib.request
 
@@ -19,6 +20,7 @@ from config import DATA_DIR, load_server_url
 from identity import wait_for_approval, get_os_info, get_or_create_identity
 from task_status import TaskBoard
 import pkg_engine
+import endpoint_telemetry
 from wua_engine import (
     NOWIN,
     apply_registry_item,
@@ -34,8 +36,8 @@ CHECKIN_INTERVAL = 20
 # 검색 시점: ① 콘솔이 요청할 때(콘솔 첫 접속 시 자동 1회, [업데이트 다시 검색] 버튼, PC별 [즉시 스캔])
 #           ② 관리자가 KB 규칙을 바꿨을 때(숨김/허용 적용 후 결과 확인) ③ 설치 명령 실행 후
 
-REPORT_HISTORY_MAX = 30       # 정기 보고 시 전송하는 설치/제거 이력 건수
-FULL_HISTORY_MAX = 100        # 상세 모달 요청 시 전송하는 전체 이력 최대 건수
+REPORT_HISTORY_MAX = 500      # 업데이트 조회 시 최근 이력을 서버에 대조 보고
+FULL_HISTORY_MAX = 500        # 상세 조회 요청 시 보고하는 최대 이력 건수
 REG_HISTORY_FILE = os.path.join(DATA_DIR, "registry_history.json")
 REG_HISTORY_KEEP = 200
 
@@ -70,6 +72,16 @@ def _install_uninstall_only(hist: list[dict], limit: int) -> list[dict]:
     return rows[:limit]
 
 
+def _within_90_days(row: dict, cutoff: float) -> bool:
+    raw = str(row.get("date") or "")
+    if not raw:
+        return False
+    try:
+        return datetime.fromisoformat(raw).timestamp() >= cutoff
+    except (ValueError, OSError):
+        return False
+
+
 class AgentWorker:
     def __init__(self, stop_event: threading.Event):
         self.stop_event = stop_event
@@ -93,6 +105,9 @@ class AgentWorker:
         self.ident: dict | None = None
         self.software_dirty = True  # 설치 프로그램 목록을 다음 체크인 때 보고할지
         self.pending_progress: list[dict] = []  # 전송 실패한 배포 결과 (다음 체크인 전에 재전송)
+        self.pending_endpoint_events: list[dict] = []
+        self.last_endpoint_poll = 0.0
+        self.usb_policy_state: bool | None = None
         # 서비스 시작 시 데이터 폴더 권한 점검에서 발견한 경고 → 첫 체크인 때 콘솔 알림으로 보고
         try:
             import acl
@@ -173,6 +188,8 @@ class AgentWorker:
 
                 scan_data = scan_updates()
                 all_hist = scan_data.get("hist", [])
+                cutoff = time.time() - 90 * 86400
+                all_hist = [h for h in all_hist if _within_90_days(h, cutoff)]
                 done_kbs = [
                     h["kb"]
                     for h in all_hist
@@ -494,6 +511,12 @@ class AgentWorker:
 
                     reg_payload = list(self.pending_reg_changes)
 
+                if time.time() - self.last_endpoint_poll >= 10:
+                    self.last_endpoint_poll = time.time()
+                    self.pending_endpoint_events.extend(endpoint_telemetry.collect_changes())
+                    self.pending_endpoint_events = self.pending_endpoint_events[-500:]
+                endpoint_payload = list(self.pending_endpoint_events)
+
                 self._flush_progress()
                 software_payload = None
                 if self.software_dirty:
@@ -531,6 +554,8 @@ class AgentWorker:
                         body["history_full"] = report_payload["history_full"]
                 if reg_payload:
                     body["reg_changes"] = reg_payload
+                if endpoint_payload:
+                    body["endpoint_events"] = endpoint_payload
                 if software_payload is not None:
                     body["software"] = software_payload
 
@@ -567,6 +592,21 @@ class AgentWorker:
                                 c for c in self.pending_reg_changes if c["cid"] not in sent
                             ]
                         self._mark_reg_changes_sent(sent)
+
+                    if endpoint_payload:
+                        sent_keys = {(x.get("category"), x.get("event"), x.get("ts"),
+                                      json.dumps(x.get("details", {}), sort_keys=True)) for x in endpoint_payload}
+                        self.pending_endpoint_events = [x for x in self.pending_endpoint_events if
+                            (x.get("category"), x.get("event"), x.get("ts"),
+                             json.dumps(x.get("details", {}), sort_keys=True)) not in sent_keys]
+
+                    desired_usb_block = bool(res.get("usb_storage_blocked", False))
+                    if desired_usb_block != self.usb_policy_state:
+                        ok, message = endpoint_telemetry.apply_usb_storage_policy(desired_usb_block)
+                        self.usb_policy_state = desired_usb_block if ok else None
+                        if message:
+                            with self.lock:
+                                self.cmd_results.append({"type": "usb_storage_policy", "ok": ok, "out": message})
 
                     # Process server commands
                     for cmd in res.get("commands", []):

@@ -7,6 +7,7 @@ import secrets
 import sys
 import threading
 import time
+from datetime import datetime
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -24,12 +25,14 @@ from .models import (
     AccessLog,
     Agent,
     AgentCommand,
+    EndpointLog,
     EventLog,
     KbRule,
     Notification,
     Policy,
     RegistryChange,
     UpdateCatalog,
+    UpdateObservation,
 )
 from .schemas import (
     AccountCreateRequest,
@@ -44,6 +47,7 @@ from .schemas import (
     RegisterRequest,
     RingChangeRequest,
     RuleRequest,
+    UsbStoragePolicyRequest,
 )
 from .security import (
     check_admin_ip,
@@ -63,6 +67,7 @@ from .settings import (
     PENDING_ALIVE_SEC,
     REGISTRY_CHANGE_KEEP,
     RETENTION_DAYS,
+    UPDATE_RETENTION_DAYS,
     SERVER_CONFIG,
 )
 
@@ -81,6 +86,13 @@ def policy_hash(items: list) -> str:
 
 def log_event(db: Session, host: str, msg: str):
     db.add(EventLog(ts=time.time(), host=host, msg=msg[:500]))
+
+
+def _update_event_time(item: dict, fallback: float) -> float:
+    try:
+        return datetime.fromisoformat(str(item.get("date") or "")).timestamp()
+    except (ValueError, OSError):
+        return fallback
 
 
 def notify_console(db: Session, level: str, category: str, title: str, message: str = "", machine_id: str = ""):
@@ -180,13 +192,16 @@ def init_default_data():
 
 
 def cleanup_old_records():
-    """보관 기간(7일)이 지난 이벤트/명령/접속/알림 로그와 만료된 명령·세션 정리"""
+    """30일 운영 로그와 90일 Windows Update 이력을 정리하고 만료 명령·세션을 제거"""
     now = time.time()
     cutoff = now - RETENTION_DAYS * 86400
     with SessionLocal() as db:
         db.query(EventLog).filter(EventLog.ts < cutoff).delete(synchronize_session=False)
         db.query(AccessLog).filter(AccessLog.ts < cutoff).delete(synchronize_session=False)
         db.query(Notification).filter(Notification.ts < cutoff).delete(synchronize_session=False)
+        db.query(EndpointLog).filter(EndpointLog.occurred_at < cutoff).delete(synchronize_session=False)
+        update_cutoff = now - UPDATE_RETENTION_DAYS * 86400
+        db.query(UpdateObservation).filter(UpdateObservation.observed_at < update_cutoff).delete(synchronize_session=False)
         # 명령 대기열: COMMAND_KEEP_DAYS 동안 한 번도 켜지지 않은 PC의 명령은 만료 처리
         expired = (
             db.query(AgentCommand)
@@ -605,6 +620,18 @@ def agent_checkin(
         agent.software_json = json.dumps(req.software[:3000], ensure_ascii=False)
         agent.software_ts = now
 
+    for item in req.endpoint_events[:100]:
+        category = str(item.get("category") or "")[:32]
+        event = str(item.get("event") or "")[:32]
+        if category not in {"network", "removable_storage"} or not event:
+            continue
+        details = item.get("details") if isinstance(item.get("details"), dict) else {}
+        db.add(EndpointLog(
+            machine_id=agent.machine_id, hostname=agent.hostname, category=category,
+            event=event, details_json=json.dumps(details, ensure_ascii=False)[:4000],
+            occurred_at=float(item.get("ts") or now),
+        ))
+
     for r in req.results:
         rtype = str(r.get("type"))
         ok = bool(r.get("ok"))
@@ -632,6 +659,44 @@ def agent_checkin(
     if req.updates is not None:
         agent.pend_json = json.dumps(req.updates, ensure_ascii=False)
         agent.upd_ts = now
+        update_keys = {r[0] for r in db.query(UpdateObservation.event_key).filter(
+            UpdateObservation.machine_id == agent.machine_id
+        ).all()}
+        for item in req.updates[:1000]:
+            if not isinstance(item, dict):
+                continue
+            update_id = str(item.get("id") or item.get("kb") or item.get("title") or "")[:128]
+            key = hashlib.sha256(f"{agent.machine_id}|{update_id}|available".encode()).hexdigest()
+            if key not in update_keys:
+                db.add(UpdateObservation(
+                    event_key=key, machine_id=agent.machine_id, hostname=agent.hostname,
+                    update_id=str(item.get("id") or "")[:128], kb=str(item.get("kb") or "")[:32],
+                    title=str(item.get("title") or "")[:512], category=str(item.get("cat") or "")[:256],
+                    state="available", observed_at=now,
+                ))
+                update_keys.add(key)
+    if req.history is not None:
+        if req.updates is None:
+            update_keys = {r[0] for r in db.query(UpdateObservation.event_key).filter(
+                UpdateObservation.machine_id == agent.machine_id
+            ).all()}
+        for item in req.history[:1000]:
+            if not isinstance(item, dict):
+                continue
+            op = item.get("op")
+            rc = item.get("rc")
+            state = "installed" if op == 1 and rc in (2, 3) else ("uninstalled" if op == 2 and rc in (2, 3) else "failed")
+            update_id = str(item.get("id") or item.get("kb") or item.get("title") or "")[:128]
+            key = hashlib.sha256(f"{agent.machine_id}|{update_id}|{item.get('date','')}|{op}|{rc}".encode()).hexdigest()
+            if key not in update_keys:
+                db.add(UpdateObservation(
+                    event_key=key, machine_id=agent.machine_id, hostname=agent.hostname,
+                    update_id=str(item.get("id") or "")[:128], kb=str(item.get("kb") or "")[:32],
+                    title=str(item.get("title") or "")[:512], category="",
+                    state=state, result_code=int(rc) if isinstance(rc, int) else None,
+                    observed_at=_update_event_time(item, now),
+                ))
+                update_keys.add(key)
     if req.history_full is not None:
         agent.hist_json = json.dumps(_merge_history([], req.history_full, replace=True), ensure_ascii=False)
         agent.hist_ts = now
@@ -679,6 +744,7 @@ def agent_checkin(
         "rules": rules_out,
         "rules_hash": policy_hash(rules_out),
         "commands": commands_out,
+        "usb_storage_blocked": bool(agent.usb_storage_blocked),
         "signing_pubkey": packages.public_key_b64(),
     }
 
@@ -1001,6 +1067,7 @@ def _serialize_agent(a: Agent, pol_dict: dict, now: float) -> dict:
         "queued_count": len(a.commands),
         "boot_ts": a.boot_ts,
         "reconnect_waiting": bool(a.reconnect_watch_since),
+        "usb_storage_blocked": bool(a.usb_storage_blocked),
     }
 
 
@@ -1072,7 +1139,8 @@ def get_dashboard_state(db: Session = Depends(get_db)):
         "defaults": {"target_release": DEFAULT_TARGET_RELEASE},
         "server": {"host": SERVER_CONFIG["host"], "port": SERVER_CONFIG["port"]},
         "limits": {"online_sec": ONLINE_WINDOW_SEC, "pending_alive_sec": PENDING_ALIVE_SEC,
-                   "retention_days": RETENTION_DAYS, "history_keep": HISTORY_KEEP},
+                   "retention_days": RETENTION_DAYS, "update_retention_days": UPDATE_RETENTION_DAYS,
+                   "history_keep": HISTORY_KEEP},
     }
 
 
@@ -1456,6 +1524,44 @@ def dispatch_commands(req: CommandRequest, db: Session = Depends(get_db)):
         notify_agent_realtime(mid, "command")
     return {"ok": True, "dispatched": len(dispatched_ids), "queued": queued, "duplicate": duplicate,
             "skipped": []}
+
+
+@app.put("/api/agents/{machine_id}/usb-storage", dependencies=ADMIN_DEPS)
+def set_usb_storage_policy(machine_id: str, req: UsbStoragePolicyRequest, db: Session = Depends(get_db)):
+    """선택한 PC 한 대의 USB 대용량 저장장치 접근을 허용/차단한다."""
+    agent = _get_agent_or_404(db, machine_id)
+    agent.usb_storage_blocked = req.blocked
+    action = "차단" if req.blocked else "허용"
+    log_event(db, "console", f"USB 대용량 저장장치 {action} 설정 → {agent.hostname}")
+    db.commit()
+    notify_agent_realtime(machine_id, "policy")
+    return {"ok": True, "blocked": agent.usb_storage_blocked}
+
+
+@app.get("/api/endpoint-logs", dependencies=ADMIN_DEPS)
+def list_endpoint_logs(category: str = "", machine_id: str = "", limit: int = 500, db: Session = Depends(get_db)):
+    q = db.query(EndpointLog)
+    if category in {"network", "removable_storage"}:
+        q = q.filter(EndpointLog.category == category)
+    if machine_id:
+        q = q.filter(EndpointLog.machine_id == machine_id)
+    rows = q.order_by(EndpointLog.occurred_at.desc()).limit(max(1, min(limit, 2000))).all()
+    return {"rows": [{"id": r.id, "machine_id": r.machine_id, "hostname": r.hostname,
+                       "category": r.category, "event": r.event,
+                       "details": json.loads(r.details_json or "{}"), "ts": r.occurred_at} for r in rows],
+            "retention_days": 30}
+
+
+@app.get("/api/update-history", dependencies=ADMIN_DEPS)
+def list_update_history(machine_id: str = "", limit: int = 1000, db: Session = Depends(get_db)):
+    q = db.query(UpdateObservation).filter(UpdateObservation.observed_at >= time.time() - UPDATE_RETENTION_DAYS * 86400)
+    if machine_id:
+        q = q.filter(UpdateObservation.machine_id == machine_id)
+    rows = q.order_by(UpdateObservation.observed_at.desc()).limit(max(1, min(limit, 5000))).all()
+    return {"rows": [{"machine_id": r.machine_id, "hostname": r.hostname, "update_id": r.update_id,
+                       "kb": r.kb, "title": r.title, "category": r.category, "state": r.state,
+                       "result_code": r.result_code, "ts": r.observed_at} for r in rows],
+            "retention_days": UPDATE_RETENTION_DAYS}
 
 
 

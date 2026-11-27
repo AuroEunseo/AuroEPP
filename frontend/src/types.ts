@@ -40,6 +40,7 @@ export interface Agent {
   boot_ts?: number | null;
   reconnect_waiting?: boolean; // 재부팅 명령 후 재연결 확인 중
   upd_ts?: number;
+  usb_storage_blocked?: boolean;
 }
 
 export interface PolicyItem {
