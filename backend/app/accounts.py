@@ -42,7 +42,13 @@ INITIAL_PASSWORD_FILE = os.path.join(BASE_DIR, "initial_admin_password.txt")
 
 SCHEMA_VERSION = 2
 PBKDF2_ITER = 310_000
-MIN_PASSWORD_LEN = 8
+MIN_PASSWORD_LEN = 12
+# 흔한 비밀번호의 영문 부분 (대소문자·숫자·기호를 붙여도 거부): 'Password1234!', 'aurora2026!!' 등
+COMMON_PASSWORD_WORDS = {
+    "password", "passwd", "passw", "pass", "aurora", "auroraworld", "auroraadmin", "admin", "administrator",
+    "qwerty", "qwertyuiop", "asdf", "asdfgh", "zxcv", "zxcvbn", "letmein", "welcome", "iloveyou", "abc", "abcd",
+    "abcdef", "test", "guest", "root", "user", "manager", "changeme", "korea", "love", "monkey", "dragon", "secret",
+}
 MAX_FAILS = 5
 LOCK_SEC = 300
 ROLES = ("admin", "operator")
@@ -104,6 +110,35 @@ def _hash_pw(password: str, salt: bytes, iterations: int = PBKDF2_ITER) -> str:
 def _make_secret(password: str) -> str:
     salt = secrets.token_bytes(16)
     return _enc("secret", {"pw_hash": _hash_pw(password, salt), "salt": salt.hex(), "iterations": PBKDF2_ITER})
+
+
+_DUMMY_SALT = secrets.token_bytes(16)
+
+
+def _dummy_check(password: str) -> None:
+    """없는 계정도 같은 시간만큼 해시를 계산해 응답 시간으로 계정 존재 여부를 알 수 없게 한다"""
+    _hash_pw(password or "", _DUMMY_SALT)
+
+
+def password_problem(password: str, username: str = "") -> str:
+    """비밀번호 정책 위반 사유 ('' = 통과): 12자 이상, 아이디·흔한 단어 기반 금지, 2종류 이상 문자"""
+    pw = password or ""
+    if len(pw) < MIN_PASSWORD_LEN:
+        return f"비밀번호는 {MIN_PASSWORD_LEN}자 이상이어야 합니다."
+    low = pw.lower()
+    user = (username or "").strip().lower()
+    if len(user) >= 3 and user in low:
+        return "비밀번호에 아이디를 넣을 수 없습니다."
+    letters = re.sub(r"[^a-z]", "", low)
+    if letters in COMMON_PASSWORD_WORDS or any(letters.startswith(w) and len(letters) - len(w) <= 2
+                                               for w in COMMON_PASSWORD_WORDS if len(w) >= 5):
+        return "흔히 쓰이는 단어를 바탕으로 한 비밀번호는 사용할 수 없습니다."
+    if len(set(pw)) < 5:
+        return "같은 문자가 반복되는 비밀번호는 사용할 수 없습니다."
+    classes = sum(bool(re.search(p, pw)) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))
+    if classes < 2:
+        return "영문 대·소문자, 숫자, 기호 중 2종류 이상을 섞어 주세요."
+    return ""
 
 
 def _check_secret(secret_enc: str, password: str) -> bool:
@@ -225,6 +260,29 @@ def _fail_keys(username: str, ip: str) -> tuple[str, str]:
     return f"{uk}|{ip}", f"{uk}|*"
 
 
+def _trusted_ip(ip: str) -> bool:
+    """계정 단위 잠금을 적용하지 않는 접속 위치: 서버 PC 자신, 그리고 콘솔 접속 허용 IP 대역(설정한 경우).
+    외부에서 실패를 쌓아 관리자를 계속 잠가 두는 공격(잠금 악용)을 서버 PC·관리 대역에서는 막는다.
+    (IP 단위 5회 잠금은 모든 위치에 그대로 적용)"""
+    import ipaddress
+
+    from .settings import SERVER_CONFIG
+
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    nets = SERVER_CONFIG.get("admin_allowed_ips") or []
+    return bool(nets) and any(addr in ipaddress.ip_network(n) for n in nets)
+
+
+def _clear_fails(c, username: str) -> None:
+    uk = _user_key((username or "").strip().lower() or "-")
+    c.execute("DELETE FROM login_fails WHERE k LIKE ?", (uk + "|%",))
+
+
 def _lock_state(c, username: str, ip: str) -> str:
     """'' | 'ip' | 'account' — 잠금 종류"""
     now = time.time()
@@ -233,6 +291,8 @@ def _lock_state(c, username: str, ip: str) -> str:
     n_ip = c.execute("SELECT COUNT(*) FROM login_fails WHERE k=? AND ts>=?", (k_ip, now - LOCK_SEC)).fetchone()[0]
     if n_ip >= MAX_FAILS:
         return "ip"
+    if _trusted_ip(ip):
+        return ""
     n_acc = c.execute("SELECT COUNT(*) FROM login_fails WHERE k=? AND ts>=?",
                       (k_acc, now - LOGIN_ACCOUNT_LOCK_SEC)).fetchone()[0]
     return "account" if n_acc >= LOGIN_ACCOUNT_MAX_FAILS else ""
@@ -274,6 +334,8 @@ def authenticate(username: str, password: str, ip: str) -> tuple[bool, str, bool
         if st:
             return False, LOCK_MSG[st], False
         row = _get_row(c, username)
+        if not row:
+            _dummy_check(password)
         if not row or not _check_secret(row["secret_enc"], password):
             now = time.time()
             c.executemany("INSERT INTO login_fails(k, ts) VALUES (?,?)",
@@ -346,8 +408,9 @@ def purge_expired_sessions() -> None:
 # 비밀번호 변경 (본인)
 # ==========================================================
 def change_password(username: str, old_pw: str, new_pw: str, keep_token: str = "") -> tuple[bool, str]:
-    if len(new_pw or "") < MIN_PASSWORD_LEN:
-        return False, f"새 비밀번호는 {MIN_PASSWORD_LEN}자 이상이어야 합니다."
+    problem = password_problem(new_pw, username)
+    if problem:
+        return False, "새 " + problem
     if new_pw == old_pw:
         return False, "새 비밀번호가 현재 비밀번호와 같습니다."
     with _lock, _conn() as c:
@@ -404,8 +467,8 @@ def create_account(username: str, role: str, created_by: str, password: str = ""
         return False, "아이디는 영문·숫자·. _ - 조합 3~32자로 입력하세요.", ""
     if role not in ROLES:
         return False, "권한 값이 올바르지 않습니다.", ""
-    if password and len(password) < MIN_PASSWORD_LEN:
-        return False, f"비밀번호는 {MIN_PASSWORD_LEN}자 이상이어야 합니다.", ""
+    if password and password_problem(password, username):
+        return False, password_problem(password, username), ""
     temp = "" if password else secrets.token_urlsafe(9)
     with _lock, _conn() as c:
         if _get_row(c, username):
@@ -456,6 +519,8 @@ def admin_reset_password(username: str) -> tuple[bool, str, str]:
             (_make_secret(temp), time.time(), row["user_key"]),
         )
         c.execute("DELETE FROM sessions WHERE user_key=?", (row["user_key"],))
+        # 잠금(로그인 실패 기록)도 함께 해제 — 비상용 --reset-password 로 잠긴 관리자를 복구할 수 있도록
+        _clear_fails(c, username)
     return True, f"'{username}' 계정의 비밀번호를 초기화했습니다.", temp
 
 

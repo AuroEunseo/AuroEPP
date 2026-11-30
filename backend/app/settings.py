@@ -14,6 +14,7 @@
   "max_pending": 200,            // 승인 대기 PC 최대 수 (초과 등록 요청은 거부)
   "register_per_min": 20,        // IP 1개가 1분에 보낼 수 있는 신규 등록 요청 수
   "require_signed_packages": false,  // true: 코드 서명(Authenticode)이 유효한 설치 파일만 등록
+  "require_malware_scan": false, // true: Defender 검사를 하지 못한 설치 파일은 등록 거부 (false 여도 콘솔에 경고)
   "default_usb_mode": "allow",   // 새로 승인한 PC의 저장장치 정책 (allow | readonly | block)
   "security_log_mb": 128         // PC의 Windows 보안 로그 최대 크기(MB). 작을 때만 늘림, 0 = 관리 안 함
 }
@@ -32,8 +33,11 @@ ALLOWED_HOSTS = ("0.0.0.0", "127.0.0.1")
 DEFAULTS = {
     "host": "0.0.0.0", "port": DEFAULT_PORT, "admin_allowed_ips": [], "tls": False, "cors_origins": [],
     "enrollment_key": "", "max_pending": 200, "register_per_min": 20, "require_signed_packages": False,
-    "default_usb_mode": "allow", "security_log_mb": 128,
+    "require_malware_scan": False, "default_usb_mode": "allow", "security_log_mb": 128,
 }
+# 설정 파일이 아예 없는 새 설치는 HTTPS 로 시작한다 (기존 설치는 파일이 있으므로 그대로 유지 →
+# 1.2 미만 에이전트가 끊기지 않음). 새 설치는 에이전트도 새로 깔리므로 처음부터 인증서를 고정한다.
+NEW_INSTALL_DEFAULTS = {"tls": True}
 SECURITY_LOG_CHOICES = (0, 128, 256, 512, 1024, 2048, 4096)
 USB_MODE_VALUES = ("allow", "readonly", "block")
 
@@ -84,6 +88,7 @@ def _validate(cfg: dict) -> dict:
         except (TypeError, ValueError):
             out[name] = DEFAULTS[name]
     out["require_signed_packages"] = cfg.get("require_signed_packages") is True
+    out["require_malware_scan"] = cfg.get("require_malware_scan") is True
     mode = str(cfg.get("default_usb_mode") or "allow")
     out["default_usb_mode"] = mode if mode in USB_MODE_VALUES else "allow"
     try:
@@ -96,7 +101,7 @@ def _validate(cfg: dict) -> dict:
 
 def load_server_config() -> dict:
     """설정 파일을 읽고(없으면 기본값으로 생성) 검증된 값을 반환"""
-    cfg = {}
+    cfg = {} if os.path.exists(CONFIG_FILE) else dict(NEW_INSTALL_DEFAULTS)
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -133,7 +138,7 @@ def save_server_config(changes: dict) -> dict:
         json.dump(valid, f, indent=2, ensure_ascii=False)
     os.replace(tmp, CONFIG_FILE)
     for k in ("admin_allowed_ips", "cors_origins", "enrollment_key", "max_pending", "register_per_min",
-              "require_signed_packages", "default_usb_mode", "security_log_mb"):
+              "require_signed_packages", "require_malware_scan", "default_usb_mode", "security_log_mb"):
         SERVER_CONFIG[k] = valid[k]  # 즉시 적용되는 값
     return valid
 

@@ -81,14 +81,30 @@ def backup_database() -> str:
     finally:
         dst.close()
         src.close()
-    # 오래된 백업 정리 (최근 BACKUP_KEEP 개 유지)
-    files = sorted(glob.glob(os.path.join(BACKUP_DIR, "aurora_enterprise_*.db")))
-    for old in files[:-BACKUP_KEEP]:
-        try:
-            os.remove(old)
-        except OSError:
-            pass
+    prune_backups()
     return dst_path
+
+
+def prune_backups(now: float | None = None) -> list[str]:
+    """오래된 백업 정리: 최근 BACKUP_KEEP 개만 두고, 그 안에서도 로그 보관 기간(RETENTION_DAYS)이 지난 것은 삭제.
+    백업에는 파일 반출 기록(사용자명·경로)·접속 기록이 들어 있어, 보관 기간을 넘겨 남기지 않는다.
+    방금 만든 백업(가장 최근 1개)은 항상 남긴다."""
+    from .settings import RETENTION_DAYS
+
+    now = now or time.time()
+    files = sorted(glob.glob(os.path.join(BACKUP_DIR, "aurora_enterprise_*.db")), key=os.path.getmtime)
+    removed = []
+    for i, path in enumerate(files):
+        newest = i == len(files) - 1
+        too_many = i < len(files) - BACKUP_KEEP
+        expired = now - os.path.getmtime(path) > RETENTION_DAYS * 86400
+        if not newest and (too_many or expired):
+            try:
+                os.remove(path)
+                removed.append(os.path.basename(path))
+            except OSError:
+                pass
+    return removed
 
 
 def _rebuild_table(conn, table, existing_cols: list[str]) -> None:

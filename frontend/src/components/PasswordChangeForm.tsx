@@ -17,7 +17,8 @@ export const PasswordChangeForm: React.FC<Props> = ({ firstLogin, onChanged }) =
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (next.length < 8) return setMsg({ ok: false, text: '새 비밀번호는 8자 이상이어야 합니다.' });
+    // 세부 규칙(아이디·흔한 단어 금지, 2종류 이상 문자)은 서버가 검사해 사유를 돌려준다
+    if (next.length < 12) return setMsg({ ok: false, text: '새 비밀번호는 12자 이상이어야 합니다.' });
     if (next !== confirm) return setMsg({ ok: false, text: '새 비밀번호 확인이 일치하지 않습니다.' });
     setBusy(true);
     try {
@@ -58,7 +59,7 @@ export const PasswordChangeForm: React.FC<Props> = ({ firstLogin, onChanged }) =
       <input
         type="password"
         className="input-dark"
-        placeholder="새 비밀번호 (8자 이상)"
+        placeholder="새 비밀번호 (12자 이상 · 영문/숫자/기호 2종류 이상)"
         value={next}
         onChange={(e) => setNext(e.target.value)}
         autoComplete="new-password"

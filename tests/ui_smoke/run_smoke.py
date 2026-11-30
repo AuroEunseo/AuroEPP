@@ -131,6 +131,9 @@ def main():
                        cwd=os.path.join(ROOT, "frontend"), check=True, stdout=subprocess.DEVNULL)
         shutil.copytree(os.path.join(ROOT, "backend", "app"), os.path.join(srv_dir, "app"),
                         ignore=shutil.ignore_patterns("__pycache__"))
+        # 기존 설치(HTTP) 조건으로 고정: 설정 파일이 없으면 새 설치로 보고 HTTPS 로 시작하기 때문
+        with open(os.path.join(srv_dir, "server_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"host": "127.0.0.1", "port": PORT}, f)
 
         print("[2/4] 테스트 서버 시작...")
         log = open(os.path.join(work, "server.log"), "w", encoding="utf-8")

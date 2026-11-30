@@ -1,4 +1,6 @@
+!include "FileFunc.nsh"
 !define AURORA_TASK_SCRIPT "$INSTDIR\resources\tasks\aurora-autostart.ps1"
+!define AURORA_CONFIG_SCRIPT "$INSTDIR\resources\tasks\aurora-config.ps1"
 ; 작업 스케줄러 작업 이름은 제품명이 바뀌어도 유지 (기존 설치본과 같은 이름이어야 제거·업데이트 시 정리됨)
 !define AURORA_TASK_NAME "AURORA Update Agent Tray"
 
@@ -10,6 +12,27 @@
 !macroend
 
 !macro customInstall
+  ; 설치 명령 인수로 서버 연결 값 지정 (콘솔 › 설정 › 보안 상태의 '에이전트 설치 명령')
+  ;   /SERVER= /PORT= /SIGNFP=(서명 키 지문) /TLSFP=(HTTPS 인증서 지문) /ENROLLKEY=(등록 키)
+  ; 지문을 넣으면 첫 연결부터 그 서버만 신뢰 → 서비스 시작 전에 먼저 기록한다
+  ${GetParameters} $R0
+  StrCpy $R1 ""
+  StrCpy $R2 ""
+  StrCpy $R3 ""
+  StrCpy $R4 ""
+  StrCpy $R5 ""
+  ClearErrors
+  ${GetOptions} $R0 "/SERVER=" $R1
+  ${GetOptions} $R0 "/PORT=" $R2
+  ${GetOptions} $R0 "/SIGNFP=" $R3
+  ${GetOptions} $R0 "/TLSFP=" $R4
+  ${GetOptions} $R0 "/ENROLLKEY=" $R5
+  ClearErrors
+  ${If} "$R1$R2$R3$R4$R5" != ""
+    DetailPrint "서버 연결 값 기록 중 (agent_config.json)..."
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${AURORA_CONFIG_SCRIPT}" -Server "$R1" -Port "$R2" -SignFp "$R3" -TlsFp "$R4" -EnrollKey "$R5"'
+  ${EndIf}
+
   DetailPrint "AURORA Endpoint Agent 백그라운드 서비스를 등록하는 중..."
   ; 부팅 시 자동 시작(--startup auto) + 비정상 종료 시 자동 재시작
   nsExec::ExecToLog '"$INSTDIR\resources\AuroraAgentEngine\AuroraAgentEngine.exe" --startup auto install'

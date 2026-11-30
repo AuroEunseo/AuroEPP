@@ -18,7 +18,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, packages
+from . import accounts, control_seq, packages
+from .guards import RequestGuardMiddleware
 from .catalog_sync import sync_catalog_database
 from .database import BASE_DIR, SessionLocal, get_db, secure_data_dir
 from .migrations import get_status, run_startup
@@ -109,6 +110,16 @@ def log_event_safe(host: str, msg: str) -> None:
     try:
         with SessionLocal() as db:
             log_event(db, host, msg)
+            db.commit()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def notify_console_safe(level: str, category: str, title: str, message: str = "") -> None:
+    """요청 DB 세션 밖에서 콘솔 알림 (실패해도 무시)"""
+    try:
+        with SessionLocal() as db:
+            notify_console(db, level, category, title, message)
             db.commit()
     except Exception:  # noqa: BLE001
         pass
@@ -301,6 +312,10 @@ def cleanup_old_records():
         packages.cleanup(db)
         db.commit()
     accounts.purge_expired_sessions()
+    # 보관 기간이 지난 DB 백업도 함께 정리 (서버를 오래 재시작하지 않아도 기간을 넘기지 않도록)
+    from .migrations import prune_backups
+
+    prune_backups()
 
 
 def warm_load():
@@ -416,6 +431,14 @@ def _startup_sequence():
                 _check_signing_key(db)
             except Exception:  # noqa: BLE001
                 pass
+            back = control_seq.check_clock_on_start()
+            if back:
+                notify_console(
+                    db, "warn", "system", "서버 시계가 과거로 이동했습니다",
+                    f"서버 PC 시계가 마지막 실행 때보다 약 {int(back // 60)}분 이르게 맞춰져 있습니다. "
+                    "에이전트 1.3 이상은 서명 일련번호로 판단해 정상 동작하지만, 1.2 에이전트는 그 시간만큼 "
+                    "정책·명령을 거부할 수 있습니다. 시계(시간 동기화) 설정을 확인하세요.",
+                )
             if st["rebuilt_tables"]:
                 notify_console(
                     db, "info", "system", "DB 구조가 갱신되었습니다",
@@ -517,10 +540,10 @@ if SERVER_CONFIG.get("cors_origins"):
 
 SECURITY_HEADERS = {
     # React 화면은 인라인 style 속성을 쓰므로 style-src 에만 'unsafe-inline' 허용 (스크립트는 같은 출처만)
-    # 화면 글꼴(Google Fonts)만 외부 허용 — 인터넷이 막힌 환경에서는 시스템 글꼴로 자동 대체
+    # 화면 글꼴은 콘솔 정적 파일에 포함 — 외부 출처(Google Fonts)를 열지 않는다
     "content-security-policy": "default-src 'self'; script-src 'self'; "
-                               "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-                               "img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self'; "
+                               "style-src 'self' 'unsafe-inline'; "
+                               "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
                                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
@@ -539,6 +562,9 @@ async def security_headers(request: Request, call_next):
     if SERVER_CONFIG.get("tls"):
         resp.headers.setdefault("strict-transport-security", "max-age=31536000")
     return resp
+
+# 본문 크기 상한·Range 제거·정적 경로 방어 (가장 바깥에서 먼저 실행되도록 마지막에 등록)
+app.add_middleware(RequestGuardMiddleware)
 
 # 프로그램 배포 API (SPA 기본 경로보다 먼저 등록해야 함)
 app.include_router(packages.router)
@@ -1032,8 +1058,10 @@ def agent_checkin(
     policy_out = {"items": pol_items, "hash": policy_hash(pol_items)}
     # 정책·규칙·저장장치·명령 전체를 서버 서명 키로 서명 (에이전트 1.2.0 이상은 서명이 맞을 때만 적용).
     # 대상 PC(mid)와 발행 시각(iat)을 함께 서명해 다른 PC로 옮기거나 예전 응답을 다시 보내는 것을 막는다.
+    # seq: 서버 시계와 무관하게 항상 커지는 일련번호 — 에이전트 1.3 이상은 이 값으로 재전송을 판단
+    # (서버 PC 시계를 바로잡아 과거로 돌아가도 정책·명령 적용이 멈추지 않음)
     control = {
-        "v": 1, "mid": agent.machine_id, "iat": now,
+        "v": 1, "mid": agent.machine_id, "iat": now, "seq": control_seq.next_seq(),
         "policy": policy_out, "rules": rules_out, "rules_hash": policy_hash(rules_out),
         "usb": {"mode": usb_mode, "temp_until": agent.usb_temp_until,
                 "temp_prev": (agent.usb_temp_prev or "block") if agent.usb_temp_until else ""},
@@ -1983,7 +2011,40 @@ def security_status(request: Request, db: Session = Depends(get_db)):
         "signing_key_created": os.path.getmtime(key_path) if os.path.exists(key_path) else None,
         "agents_total": len(agents), "agents_legacy": old,
         "retention_days": RETENTION_DAYS, "update_retention_days": UPDATE_RETENTION_DAYS,
+        "require_malware_scan": SERVER_CONFIG.get("require_malware_scan"),
+        "setup_incomplete": setup_incomplete(),
+        "agent_install_hint": agent_install_hint(request),
     }
+
+
+def setup_incomplete() -> list[str]:
+    """운영 전환 전에 켜야 하는 보안 설정 중 아직 켜지 않은 항목 (대시보드 배너·설정 화면 표시)"""
+    todo = []
+    if not SERVER_CONFIG.get("tls"):
+        todo.append("HTTPS 사용")
+    if not SERVER_CONFIG.get("admin_allowed_ips"):
+        todo.append("콘솔 접속 허용 IP")
+    if not SERVER_CONFIG.get("enrollment_key"):
+        todo.append("에이전트 등록 키")
+    if not SERVER_CONFIG.get("require_signed_packages"):
+        todo.append("설치 파일 코드 서명 필수")
+    return todo
+
+
+def agent_install_hint(request: Request) -> dict:
+    """에이전트 설치 명령에 넣을 값: 첫 연결부터 이 서버의 서명 키·인증서만 신뢰하도록 지문을 미리 지정"""
+    from . import tls as tls_mod
+
+    host = (request.url.hostname or "").strip()
+    if not host or host in ("127.0.0.1", "localhost", "::1"):
+        host = "<관제 서버 IP>"
+    args = [f"/SERVER={host}", f"/PORT={SERVER_CONFIG['port']}", f"/SIGNFP={packages.signing_fingerprint()}"]
+    tls_fp = tls_mod.fingerprint() if SERVER_CONFIG.get("tls") else ""
+    if tls_fp:  # 인증서가 아직 없으면(HTTPS 전환 후 재시작 전) 넣지 않는다
+        args.append(f"/TLSFP={tls_fp}")
+    if SERVER_CONFIG.get("enrollment_key"):
+        args.append("/ENROLLKEY=<등록 키>")
+    return {"args": args, "command": '"AURORA Endpoint Agent Setup.exe" /S ' + " ".join(args)}
 
 
 def _ver_tuple(v: str) -> tuple:
@@ -1998,7 +2059,7 @@ def update_security_settings(payload: dict, request: Request, db: Session = Depe
                              actor: dict = Depends(verify_admin)):
     """관리자 전용: 보안 설정 저장 (tls 는 서버 재시작 후 적용)"""
     allowed = {"tls", "admin_allowed_ips", "enrollment_key", "max_pending", "register_per_min",
-               "require_signed_packages", "default_usb_mode", "security_log_mb"}
+               "require_signed_packages", "require_malware_scan", "default_usb_mode", "security_log_mb"}
     changes = {k: v for k, v in (payload or {}).items() if k in allowed}
     if "admin_allowed_ips" in changes:
         ips = changes["admin_allowed_ips"] or []

@@ -1,5 +1,9 @@
-fastapi==0.115.5
-uvicorn[standard]==0.32.1
+# 관제 서버 의존성 — 버전 고정 (보안 QA 2026-11: starlette 0.41.3 공개 취약점 해소)
+# fastapi 0.165.0 → starlette 1.10.0 (PYSEC-2026-1942 Range CPU 고갈, -2281 Windows UNC/NTLM, -161/-248 request.url 등 해결)
+# 올릴 때는 tests/security 와 UI 스모크·에이전트 시뮬레이션을 다시 실행할 것
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn[standard]==0.55.0
 sqlalchemy==2.0.36
-pydantic==2.9.2
-cryptography>=42
+pydantic==2.14.4
+cryptography==50.0.2

@@ -21,6 +21,9 @@ type SecStatus = {
   agents_legacy: number;
   retention_days: number;
   update_retention_days: number;
+  require_malware_scan: boolean;
+  setup_incomplete: string[];
+  agent_install_hint: { args: string[]; command: string };
 };
 
 const fp = (v: string) => (v ? v.match(/.{1,4}/g)!.slice(0, 16).join(' ') : '-');
@@ -93,7 +96,21 @@ export const SecurityPanel: React.FC<{ isAdmin: boolean; onToast: (m: string) =>
         {item('PC의 Windows 보안 로그 최대 크기', st.security_log_mb ? `${st.security_log_mb}MB 이상으로 유지` : '관리 안 함',
           false, st.security_log_mb ? ok : warn)}
         {item('에이전트 1.2 미만', `${st.agents_legacy} / ${st.agents_total}대`, false, st.agents_legacy ? warn : ok)}
-        {item('로그 보관', `일반·장치 ${st.retention_days}일 · 업데이트 ${st.update_retention_days}일`)}
+        {item('로그 보관', `일반·장치·DB 백업 ${st.retention_days}일 · 업데이트 ${st.update_retention_days}일`)}
+        {item('설치 파일 백신 검사', st.require_malware_scan ? '검사 못 하면 등록 거부' : '검사 못 하면 경고 후 등록', false,
+          st.require_malware_scan ? ok : undefined)}
+        {item('보안 설정 미완료', st.setup_incomplete.length ? st.setup_incomplete.join(' · ') : '없음', false,
+          st.setup_incomplete.length ? warn : ok)}
+      </div>
+      <div className="sec-install">
+        <div className="k">에이전트 설치 명령 (첫 연결부터 이 서버의 서명 키·인증서만 신뢰)</div>
+        <code className="mono">{st.agent_install_hint.command}</code>
+        <button className="btn btn-ghost" onClick={() => navigator.clipboard?.writeText(st.agent_install_hint.command).then(
+          () => onToast('✓ 설치 명령을 복사했습니다.'), () => onToast('복사하지 못했습니다.'))}>복사</button>
+        <p className="admin-only-note">
+          관리자 권한 명령 프롬프트에서 실행합니다. /SIGNFP·/TLSFP 를 넣으면 같은 망의 다른 서버가 첫 응답을 바꿔치기해도
+          에이전트가 신뢰하지 않습니다. 등록 키는 직접 입력하세요.
+        </p>
       </div>
       <p className="page-desc" style={{ marginTop: 10 }}>
         signing.key · accounts.key · server_tls.* 는 서버 데이터 폴더(C:\ProgramData\AURORA\Server)에 있습니다. 서명 키를 잃으면
@@ -149,6 +166,9 @@ export const SecurityPanel: React.FC<{ isAdmin: boolean; onToast: (m: string) =>
           <label>설치 파일 코드 서명 필수</label>
           <input type="checkbox" checked={st.require_signed_packages} disabled={busy}
             onChange={(e) => save({ require_signed_packages: e.target.checked })} />
+          <label>설치 파일 백신 검사 필수</label>
+          <input type="checkbox" checked={!!st.require_malware_scan} disabled={busy}
+            onChange={(e) => save({ require_malware_scan: e.target.checked })} />
         </div>
       ) : (
         <p className="admin-only-note">보안 설정 변경은 관리자 계정만 할 수 있습니다.</p>

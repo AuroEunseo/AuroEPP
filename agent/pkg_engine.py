@@ -21,7 +21,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from agent_log import get_logger
-from config import DATA_DIR
+from config import DATA_DIR, load_signing_fingerprint
 import transport
 
 IS_WIN = sys.platform == "win32"
@@ -66,9 +66,24 @@ class PackageError(Exception):
 _PIN_WARNED: list = []
 
 
+def key_fingerprint(b64: str) -> str:
+    try:
+        return hashlib.sha256(base64.b64decode(b64.strip())).hexdigest()
+    except (ValueError, TypeError):
+        return ""
+
+
 def pin_pubkey(b64: str) -> None:
-    """최초 1회만 저장. 이후 다른 키가 오면 무시하고 경고만 남긴다 (서버 사칭 방지)"""
+    """최초 1회만 저장. 이후 다른 키가 오면 무시하고 경고만 남긴다 (서버 사칭 방지).
+    설치 시 서명 키 지문(signing_fingerprint)을 지정했다면 그 지문과 같은 키만 저장한다."""
     if not b64:
+        return
+    preset = load_signing_fingerprint()
+    if preset and key_fingerprint(b64) != preset:
+        if not _PIN_WARNED:
+            _PIN_WARNED.append(1)
+            log.warning("서버가 보낸 서명 키가 설치 시 지정한 지문과 다릅니다 → 고정하지 않음 (다른 서버이거나 "
+                        "응답이 바뀌었을 수 있음. 지정 지문: %s…)", preset[:16])
         return
     try:
         if os.path.exists(PUBKEY_FILE):
@@ -86,13 +101,23 @@ def pin_pubkey(b64: str) -> None:
         log.warning("서명 공개키 저장 실패: %s", e)
 
 
+def _pinned_key() -> Ed25519PublicKey:
+    """고정된 서버 서명 공개키. 설치 시 지정한 지문과 다르면(예: 지정 전에 다른 키가 고정됨) 사용하지 않는다."""
+    with open(PUBKEY_FILE, "r", encoding="ascii") as f:
+        b64 = f.read().strip()
+    preset = load_signing_fingerprint()
+    if preset and key_fingerprint(b64) != preset:
+        raise PackageError("고정된 서버 서명 키가 설치 시 지정한 지문과 달라 정책·명령을 적용하지 않음 "
+                           "(에이전트 앱 [서버 연결 관리 › 서버 키 다시 고정] 후 다시 연결)")
+    return Ed25519PublicKey.from_public_bytes(base64.b64decode(b64))
+
+
 def verify_command(payload: dict, machine_id: str) -> dict:
     """서명 검증에 성공한 경우에만 명령 내용(dict)을 돌려준다"""
     if not os.path.exists(PUBKEY_FILE):
         raise PackageError("서버 서명 공개키가 없어 명령을 검증할 수 없습니다 (에이전트 서비스를 다시 시작하세요)")
+    pub = _pinned_key()
     try:
-        with open(PUBKEY_FILE, "r", encoding="ascii") as f:
-            pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(f.read().strip()))
         blob = base64.b64decode(payload["signed"])
         pub.verify(base64.b64decode(payload["sig"]), blob)
     except (InvalidSignature, KeyError, ValueError) as e:
@@ -145,9 +170,8 @@ def verify_control(res: dict, machine_id: str) -> dict | None:
         return None
     if not os.path.exists(PUBKEY_FILE):
         raise PackageError("서버 서명 공개키가 없어 정책·명령을 검증할 수 없음")
+    pub = _pinned_key()
     try:
-        with open(PUBKEY_FILE, "r", encoding="ascii") as f:
-            pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(f.read().strip()))
         blob = base64.b64decode(ctl["signed"])
         pub.verify(base64.b64decode(ctl["sig"]), blob)
         body = json.loads(blob.decode("utf-8"))
@@ -157,6 +181,17 @@ def verify_control(res: dict, machine_id: str) -> dict | None:
         raise PackageError("다른 PC 대상의 정책·명령이라 적용하지 않음")
     iat = float(body.get("iat") or 0)
     last = float(state.get("iat") or 0)
+    seq = body.get("seq")
+    last_seq = state.get("seq")
+    if isinstance(seq, int) and not isinstance(seq, bool):
+        # 서버 1.3 이상: 시계와 무관한 일련번호로 판단 → 서버 시계를 과거로 바로잡아도 정상 응답은 계속 적용
+        if isinstance(last_seq, int) and seq <= last_seq:  # 서버는 같은 번호를 두 번 쓰지 않는다
+            raise PackageError("이전에 받은 응답이 다시 들어와 적용하지 않음 (재전송 의심 · 일련번호)")
+        save_control_state(signed_seen=True, seq=seq, iat=max(iat, last), clock_offset=iat - time.time())
+        return body
+    if isinstance(last_seq, int):
+        # 일련번호를 쓰는 서버를 본 뒤 번호 없는 응답 = 업그레이드 전 응답의 재전송으로 본다
+        raise PackageError("일련번호가 없는 이전 형식 응답이라 적용하지 않음 (재전송 의심)")
     if iat < last - CONTROL_CLOCK_SLACK:
         raise PackageError("이전에 받은 응답이 다시 들어와 적용하지 않음 (재전송 의심)")
     save_control_state(signed_seen=True, iat=max(iat, last), clock_offset=iat - time.time())
@@ -409,6 +444,65 @@ def install(path: str, body: dict) -> tuple[int, str]:
     return code, _result(code, "install", body["kind"], log_path)
 
 
+# 일반 사용자가 쓸 수 있는 계정(그룹) SID: Everyone, Authenticated Users, Users, INTERACTIVE
+_USER_SIDS = {"S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-4"}
+# 파일 내용·권한·소유자를 바꿀 수 있는 권한 비트 (FILE_WRITE_DATA, FILE_APPEND_DATA, WRITE_DAC, WRITE_OWNER,
+# DELETE, GENERIC_WRITE, GENERIC_ALL)
+_WRITE_MASK = 0x0002 | 0x0004 | 0x00040000 | 0x00080000 | 0x00010000 | 0x40000000 | 0x10000000
+
+
+def exe_from_cmdline(cmd: str) -> str:
+    """삭제 명령 문자열에서 실행 파일 경로만 꺼낸다 ("C:\\a b\\x.exe" /S → C:\\a b\\x.exe)"""
+    cmd = (cmd or "").strip()
+    if cmd.startswith('"'):
+        return cmd[1:].split('"', 1)[0]
+    m = re.match(r"(.+?\.exe)(?:\s|$)", cmd, re.I)
+    return m.group(1) if m else cmd.split(" ", 1)[0]
+
+
+def user_writable_location(path: str) -> bool:
+    """경로만으로 판단: 사용자 프로필(공용 폴더 포함)·AppData·임시 폴더 아래는 일반 사용자가 바꿀 수 있는 위치.
+    레지스트리의 삭제 명령은 항상 Windows 경로이므로 ntpath 로 비교한다."""
+    import ntpath
+
+    p = ntpath.normcase(ntpath.normpath(path or ""))
+    users = ntpath.normcase(os.environ.get("SystemDrive", "C:") + "\\Users\\")
+    return p.startswith(users) or "\\temp\\" in p or "\\appdata\\" in p
+
+
+def _acl_user_writable(path: str) -> bool:
+    """파일 또는 그 폴더의 ACL 에서 일반 사용자 그룹에 쓰기 권한이 있으면 True (확인 불가 시 False)"""
+    try:
+        import win32security
+    except ImportError:
+        return False
+    for target in (path, os.path.dirname(path)):
+        try:
+            sd = win32security.GetFileSecurity(target, win32security.DACL_SECURITY_INFORMATION)
+            dacl = sd.GetSecurityDescriptorDacl()
+            if dacl is None:
+                return True  # DACL 없음 = 모든 사용자 전체 권한
+            for i in range(dacl.GetAceCount()):
+                (ace_type, _flags), mask, sid = dacl.GetAce(i)[:3]
+                if ace_type == 0 and win32security.ConvertSidToStringSid(sid) in _USER_SIDS and mask & _WRITE_MASK:
+                    return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def check_uninstaller(cmd: str) -> None:
+    """레지스트리의 삭제 명령을 SYSTEM 으로 실행하기 전 확인: 일반 사용자가 바꿀 수 있는 실행 파일이면 실행하지 않음
+    (사용자 폴더에 있는 삭제 프로그램을 바꿔치기해 SYSTEM 권한을 얻는 권한 상승 방지)"""
+    exe = exe_from_cmdline(cmd)
+    if re.search(r"(^|\\)msiexec(\.exe)?$", exe, re.I):
+        return
+    if user_writable_location(exe) or (IS_WIN and os.path.exists(exe) and _acl_user_writable(exe)):
+        raise PackageError(
+            f"삭제 프로그램이 일반 사용자가 바꿀 수 있는 위치에 있어 SYSTEM 권한으로 실행하지 않았습니다 ({exe[:160]}). "
+            "콘솔의 프로그램 정보에 '삭제 명령'을 직접 입력하세요")
+
+
 def uninstall(body: dict) -> tuple[int, str]:
     timeout = int(body.get("timeout_min") or 30)
     if (body.get("uninstall_cmd") or "").strip():
@@ -421,6 +515,7 @@ def uninstall(body: dict) -> tuple[int, str]:
         cmd = f"msiexec.exe /x {entry['product_code']} /qn /norestart"
     elif entry["quiet_uninstall"]:
         cmd = entry["quiet_uninstall"]
+        check_uninstaller(cmd)
     elif re.search(r"msiexec", entry["uninstall"], re.I):
         cmd = re.sub(r"/I", "/X", entry["uninstall"], flags=re.I) + " /qn /norestart"
     elif entry["uninstall"]:

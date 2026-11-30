@@ -5,7 +5,10 @@
 
 {
   "server_ip": "192.168.0.10",
-  "server_port": 1557
+  "server_port": 1557,
+  "enroll_key": "",            // (선택) 서버 enrollment_key
+  "tls_fingerprint": "",       // (선택) 서버 HTTPS 인증서 SHA-256 — 첫 연결부터 이 인증서만 신뢰
+  "signing_fingerprint": ""    // (선택) 서버 서명 공개키 SHA-256 — 첫 연결부터 이 키만 신뢰
 }
 """
 import json
@@ -54,6 +57,22 @@ def load_enroll_key() -> str:
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             return str(json.load(f).get("enroll_key") or "")[:128]
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _hex_fp(v) -> str:
+    fp = re.sub(r"[\s:]", "", str(v or "")).lower()
+    return fp if re.fullmatch(r"[0-9a-f]{64}", fp) else ""
+
+
+def load_signing_fingerprint() -> str:
+    """설치 시 지정한 관제 서버 서명 공개키 지문(SHA-256, 64자리 16진수).
+    값이 있으면 첫 연결에서도 이 지문과 같은 키만 고정한다 (첫 응답 바꿔치기로 공격자 키를 고정하는 것 방지).
+    설치 명령: AURORA Endpoint Agent Setup.exe /SIGNFP=<콘솔 설정 › 보안 상태의 서명 키 지문>"""
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return _hex_fp(json.load(f).get("signing_fingerprint"))
     except (OSError, ValueError, AttributeError):
         return ""
 

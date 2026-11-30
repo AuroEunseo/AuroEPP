@@ -15,6 +15,7 @@ const norm = (t) =>
     .replace(/포트 \d+/g, '포트 <PORT>')
     .replace(/서명 키 [A-Za-z0-9+/=]+…/g, '서명 키 <KEY>…')
     .replace(/\b[0-9a-f]{4}( [0-9a-f]{4}){7,}\b/g, '<FP>') // 서명 키·인증서 지문 (실행마다 새 키)
+    .replace(/\/(SIGNFP|TLSFP)=[0-9a-f]{64}/g, '/$1=<FP>') // 에이전트 설치 명령의 지문
     .replace(/[ \t]+/g, ' ')
     .trim();
 

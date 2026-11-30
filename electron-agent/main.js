@@ -145,13 +145,26 @@ function readServerConfig() {
   };
 }
 
+// 설치 시 지정한 값(등록 키·HTTPS 인증서 지문·서명 키 지문)은 서버 주소를 바꿔도 유지한다.
+// (이전 버전은 서버 주소만 다시 써서 트레이 앱이 실행될 때마다 이 값들이 지워졌다)
+const PRESERVED_CONFIG_KEYS = ['enroll_key', 'tls_fingerprint', 'signing_fingerprint'];
+
 function writeServerConfig(ip, port) {
   ensureDataDir();
+  const prev = readJsonSafe(CONFIG_FILE, {});
   const payload = {
     server_ip: normalizeHost(ip),
     server_port: parseInt(port, 10) || DEFAULT_SERVER_PORT,
   };
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(payload, null, 2), 'utf8');
+  for (const k of PRESERVED_CONFIG_KEYS) {
+    if (prev && typeof prev[k] === 'string' && prev[k]) payload[k] = prev[k];
+  }
+  const text = JSON.stringify(payload, null, 2);
+  // 내용이 같으면 다시 쓰지 않는다 (불필요한 파일 쓰기·서비스 재시작 방지)
+  try {
+    if (fs.readFileSync(CONFIG_FILE, 'utf8') === text) return payload;
+  } catch (_e) { /* 없음 */ }
+  fs.writeFileSync(CONFIG_FILE, text, 'utf8');
   return payload;
 }
 
@@ -647,6 +660,7 @@ function createMainWindow(startHidden = false, view = 'home') {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true, // 렌더러를 OS 샌드박스에서 실행 (preload 는 contextBridge·ipcRenderer 만 사용)
     },
   });
 

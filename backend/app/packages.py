@@ -181,6 +181,16 @@ async def upload_package_file(
         av = await run_in_threadpool(filecheck.scan_malware, path)
         if av == "detected":
             problem = "Microsoft Defender 가 악성 코드를 탐지해 등록하지 않았습니다."
+        elif av == "skipped":
+            if SERVER_CONFIG.get("require_malware_scan"):
+                problem = ("백신 검사(Microsoft Defender)를 하지 못해 등록하지 않았습니다. 서버 PC의 Defender 상태를 확인하세요 "
+                           "(설정 › 보안 설정의 '백신 검사 필수'를 끄면 경고만 남기고 등록합니다).")
+            else:
+                _main().log_event_safe("console", f"설치 파일 백신 검사 생략: {filename} — Defender 를 실행하지 못함")
+                _main().notify_console_safe(
+                    "warn", "security", f"백신 검사 없이 등록: {filename}",
+                    "서버 PC에서 Microsoft Defender 검사를 실행하지 못해 검사 없이 등록했습니다. "
+                    "배포 전에 직접 검사하거나, 설정 › 보안 설정에서 '백신 검사 필수'를 켜세요.")
     if problem:
         try:
             os.remove(path)

@@ -16,9 +16,15 @@ export const DashboardPage: React.FC = () => {
   const pending = state.pending_agents || [];
   const isOnline = (a: Agent) => isAgentOnline(a, state.now);
   const [dev, setDev] = useState<any>(null);
+  const [setupTodo, setSetupTodo] = useState<string[]>([]);
   useEffect(() => {
     apiFetch('/device-security/summary').then(setDev).catch(() => setDev(null));
   }, [lastRefreshed]);
+  useEffect(() => {
+    apiFetch<{ setup_incomplete?: string[] }>('/security/status')
+      .then((s) => setSetupTodo(s.setup_incomplete || []))
+      .catch(() => setSetupTodo([]));
+  }, []);
   const compliancePct = agents.length
     ? Math.round((100 * agents.filter(isPolicyApplied).length) / agents.length)
     : 0;
@@ -37,6 +43,16 @@ export const DashboardPage: React.FC = () => {
           <RefreshCw size={13} style={{ color: 'var(--accent-text)' }} /> 지금 새로고침
         </button>
       </div>
+
+      {setupTodo.length > 0 && (
+        <div className="glass-card security-setup-banner" role="alert">
+          <ShieldCheck size={16} style={{ color: '#f59e0b', flexShrink: 0 }} />
+          <div style={{ flex: 1 }}>
+            <b>보안 설정 미완료</b> — 운영 전환 전에 켜야 하는 항목: {setupTodo.join(' · ')}
+          </div>
+          <button className="btn btn-ghost" onClick={() => navigate('settings')}>설정으로 이동</button>
+        </div>
+      )}
 
       <div className="kpi-grid">
         <div

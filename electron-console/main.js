@@ -219,6 +219,7 @@ async function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true, // 렌더러를 OS 샌드박스에서 실행 (preload 는 contextBridge·ipcRenderer 만 사용)
     },
   });
 

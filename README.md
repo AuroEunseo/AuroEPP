@@ -70,6 +70,34 @@ Windows Security log; size the Security log accordingly.
 - **Agent app** — runs as invoker; standard users get a read-only view (status files under `public\`) and a
   "관리자 권한으로 다시 열기" button. The agent token is never shown; only its SHA-256 fingerprint.
 
+## Security hardening (v2.5 · agent/console 1.3.0)
+
+- **Pinned trust from the first contact** — install agents with the command shown in Settings › 보안 상태
+  (`/SERVER= /PORT= /SIGNFP= [/TLSFP=] [/ENROLLKEY=]`). With `signing_fingerprint` / `tls_fingerprint` preset the agent
+  never pins a different key or certificate, even if the first response is replaced on the network.
+  The tray app now keeps these preset values (earlier versions overwrote `agent_config.json` with the address only).
+- **Replay protection independent of the clock** — signed check-in responses carry a monotonic `seq`
+  (`control_seq.json` in the server data folder). Agents 1.3.0 compare `seq`, so correcting a fast server clock no
+  longer stops policy delivery; the server warns when its clock moved backwards since the last run.
+- **Request limits** — 16 KB body limit for unauthenticated endpoints (login, registration), 8 MB for check-in,
+  2 MB elsewhere (uploads keep their own 4 GB limit); registration fields are length-limited and stripped of control
+  characters.
+- **Framework** — fastapi 0.165 / starlette 1.10 (Range CPU exhaustion, Windows UNC/NTLM and request.url issues of
+  starlette 0.41.3). `Range` headers are dropped and `/assets` paths with `\`, `:` or `..` are rejected as defense in depth.
+  `build/build_nsis.ps1` installs the pinned requirements and refuses to build with starlette < 1.3.1.
+- **Login** — the per-account lockout does not apply to the server PC itself or to `admin_allowed_ips`, and
+  `--reset-password` also clears the lockout; unknown accounts cost the same hashing time; new passwords need 12+
+  characters, two character classes and no username/common-word base.
+- **Retention** — DB backups older than the log retention (30 days) are deleted, also during the periodic cleanup.
+- **Uploads** — `require_malware_scan` rejects installers Defender could not scan; otherwise a console warning is raised.
+- **Uninstall** — registry uninstallers located in user-writable places (user profiles incl. Public, AppData, Temp, or
+  with a write ACE for Users/Everyone) are not executed as SYSTEM.
+- **Apps** — Electron 45 with renderer sandbox and fuses (RunAsNode / NODE_OPTIONS / --inspect off, asar integrity,
+  app.asar only, cookie encryption). Console fonts are bundled; the CSP has no external origins.
+- **New installs** start with HTTPS (only when `server_config.json` does not exist yet). The dashboard shows
+  "보안 설정 미완료" until HTTPS, admin IP allow-list, enrollment key and signed-package requirement are set.
+- Regression tests: `python -m pytest tests/security -q` and `python tests/ui_smoke/run_smoke.py`.
+
 ## Operational notes
 
 - Configure Windows Firewall to allow the server port only from the internal network.
