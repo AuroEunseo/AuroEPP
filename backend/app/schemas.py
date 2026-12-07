@@ -87,6 +87,8 @@ class CheckinRequest(BaseModel):
     # v3.0 P1: 업데이트 설치 작업 보고 (바뀐 작업만, 업데이트별 결과 포함) · 에이전트 지원 기능 목록
     wu_jobs: List[Dict[str, Any]] = Field(default_factory=list, max_length=100)
     caps: List[Text(32)] = Field(default_factory=list, max_length=20)
+    # v3.0 P2: 레지스트리 정책 준수 현황 (바뀐 경우에만)
+    reg_compliance: Optional[Dict[str, Any]] = None
 
 
 class LoginRequest(BaseModel):

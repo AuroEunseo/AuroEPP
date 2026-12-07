@@ -81,6 +81,23 @@ const norm = (t) =>
   }
   await shot('policy_ring0');
 
+  // v3.0 P2: 레지스트리 정책 화면의 템플릿 · 준수 현황 · 값 조회 탭 (ring1 기준)
+  if (ringSel) {
+    await ringSel.selectOption('ring1');
+    await p.waitForTimeout(400);
+  }
+  for (const [label, key] of [['템플릿', 'reg_templates'], ['준수 현황', 'reg_compliance'], ['값 조회', 'reg_query']]) {
+    await p.click(`.chip:has-text("${label}")`);
+    await p.waitForTimeout(800);
+    if (key === 'reg_query') {
+      await p.click('tbody tr:has-text("#1") >> nth=0');
+      await p.waitForTimeout(800);
+    }
+    await shot(key);
+  }
+  await p.click('.chip:has-text("정책 편집")');
+  await p.waitForTimeout(300);
+
   await p.click(sub('Windows 업데이트 규칙'));
   await p.waitForTimeout(400);
   const kb = await p.$('input[placeholder*="KB"]');

@@ -117,16 +117,41 @@ def seed(srv_dir):
         {"id": "5f0c0000-0000-4000-8000-000000000002", "kb": "", "title": "Synthetic Corp - Display - 31.0.0.1 (합성 드라이버)",
          "size": 20971520, "hid": False, "cat": "Drivers", "drv": True},
     ]
-    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-01", "agent_ver": "1.4.0", "ack_supported": True,
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-01", "agent_ver": "1.5.0", "ack_supported": True,
                                  "updates": upd}, headers=syn1)
     call("/api/wu/jobs", {"machine_ids": ["SYN-1"], "mode": "selected", "update_ids": [upd[1]["id"]]}, t)
     jid = call("/api/wu/jobs?machine_id=SYN-1", None, t)["jobs"][0]["id"]
-    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-01", "agent_ver": "1.4.0", "ack_supported": True,
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-01", "agent_ver": "1.5.0", "ack_supported": True,
                                  "wu_jobs": [{"job_id": jid, "rev": 5, "state": "failed", "progress": 100,
                                               "detail": "설치 성공 0건, 실패 1건 (합성)",
                                               "results": [{"uid": upd[1]["id"], "kb": "", "title": upd[1]["title"],
                                                            "drv": True, "phase": "install", "rc": 4,
                                                            "hr": "0x80070643"}]}]}, headers=syn1)
+    # v3.0 P2 합성 데이터 (SYN-1 = 에이전트 1.5.0): 준수 현황 보고, PC에서 바뀐 값을 되돌린 기록,
+    # PC 전용 정책 1건, 값 조회 1건과 응답 (합성 SID·계정, 실제 PC 값 아님)
+    wu_path = "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate"
+    desk = "Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop"
+    sid = "S-1-5-21-1000-2000-3000-1001"
+    call("/api/agents/checkin", {
+        "hostname": "PC-SAMPLE-01", "agent_ver": "1.5.0", "ack_supported": True,
+        "reg_compliance": {"hash": "syn", "sig": "syn-1", "items": [
+            {"key": f"HKLM\\{wu_path}\\DeferQualityUpdates".upper(), "hive": "HKLM", "path": wu_path,
+             "name": "DeferQualityUpdates", "state": "reapplied", "drifts": 2},
+            {"key": f"HKLM\\{wu_path}\\ExcludeWUDriversInQualityUpdate".upper(), "hive": "HKLM", "path": wu_path,
+             "name": "ExcludeWUDriversInQualityUpdate", "state": "compliant"},
+            {"key": f"HKCU\\{desk}\\ScreenSaveTimeOut".upper(), "hive": "HKCU", "path": desk,
+             "name": "ScreenSaveTimeOut", "state": "pending"}]},
+        "reg_changes": [{"cid": "syn-drift-1", "ts": time.time() - 30, "source": "drift", "policy_hash": "syn",
+                         "path": wu_path, "name": "DeferQualityUpdates", "op": "set", "old_exists": True,
+                         "old_type": 4, "old_value": 0, "new_exists": True, "new_type": 4, "new_value": 1}],
+    }, headers=syn1)
+    call("/api/reg/pc/SYN-1", {"items": [{"hive": "HKCU", "path": desk, "name": "ScreenSaveTimeOut",
+                                          "type": "SZ", "value": "300"}]}, t, method="PUT")
+    q = call("/api/reg/queries", {"hive": "HKCU", "path": desk, "name": "ScreenSaveTimeOut", "ring": "ring1"}, t)
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-01", "agent_ver": "1.5.0", "ack_supported": True,
+                                 "results": [{"type": "reg_query", "ok": True, "qid": q["id"], "out": "",
+                                              "values": [{"sid": sid, "user": "SYN\\user01", "exists": True,
+                                                          "type": "SZ", "value": "300"}]}]}, headers=syn1)
     call("/api/auth/logout", {}, t)
     # 로그인 시 '콘솔 시작 검색'이 온라인 PC를 대상으로 하도록 마지막 통신 시각을 현재로
     c = sqlite3.connect(os.path.join(srv_dir, "aurora_enterprise.db"))

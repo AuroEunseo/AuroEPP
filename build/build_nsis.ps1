@@ -54,6 +54,8 @@ pyinstaller --noconfirm --onedir --clean `
     --hidden-import "transport" `
     --hidden-import "wua_com" `
     --hidden-import "wu_jobs" `
+    --hidden-import "reg_engine" `
+    --hidden-import "reg_rules" `
     --hidden-import "win32com.client" `
     --hidden-import "pythoncom" `
     --hidden-import "win32ts" `

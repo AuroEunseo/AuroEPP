@@ -18,7 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, control_seq, packages, wu
+from . import accounts, control_seq, packages, reg, reg_rules, wu
 from .guards import RequestGuardMiddleware
 from .catalog_sync import sync_catalog_database
 from .database import BASE_DIR, SessionLocal, get_db, secure_data_dir
@@ -80,14 +80,7 @@ DEFAULT_TARGET_RELEASE = os.getenv("AURORA_TARGET_RELEASE", "25H2").strip() or "
 # 기존 DB에 남아 있는 지원 종료 버전 기본값 → DEFAULT_TARGET_RELEASE 로 자동 전환
 LEGACY_TARGET_RELEASES = {"24H2"}
 
-POLICY_ROOT = "SOFTWARE\\POLICIES\\"
-# SOFTWARE\Policies 아래라도 보안 기능을 끌 수 있는 경로 (저장 전에 관리자에게 한 번 더 확인)
-RISKY_POLICY_PATHS = (
-    "\\MICROSOFT\\WINDOWS DEFENDER", "\\MICROSOFT\\MICROSOFT ANTIMALWARE", "\\MICROSOFT\\WINDOWSFIREWALL",
-    "\\MICROSOFT\\WINDOWS\\REMOVABLESTORAGEDEVICES", "\\MICROSOFT\\WINDOWS\\EVENTLOG",
-    "\\MICROSOFT\\WINDOWS\\SYSTEM", "\\MICROSOFT\\WINDOWS NT\\TERMINAL SERVICES",
-    "\\MICROSOFT\\WINDOWS\\DEVICEGUARD", "\\MICROSOFT\\FVE",
-)
+# 레지스트리 정책 경로 허용·금지·재확인 규칙은 reg_rules.py (에이전트와 같은 파일, v3.0 P2)
 ADMIN_DEPS = [Depends(verify_admin), Depends(require_ready)]
 # 관리자 전용: 통제를 약화하거나(저장장치 허용·정책 변경) PC 신원을 바꾸는(승인·토큰 폐기·삭제) 기능
 ADMIN_ONLY_DEPS = [Depends(require_admin_role), Depends(require_ready)]
@@ -314,6 +307,7 @@ def cleanup_old_records():
             db.delete(c)
         packages.cleanup(db)
         wu.cleanup(db, now)
+        reg.cleanup(db, now)
         db.commit()
     accounts.purge_expired_sessions()
     # 보관 기간이 지난 DB 백업도 함께 정리 (서버를 오래 재시작하지 않아도 기간을 넘기지 않도록)
@@ -573,6 +567,7 @@ app.add_middleware(RequestGuardMiddleware)
 # 프로그램 배포 API (SPA 기본 경로보다 먼저 등록해야 함)
 app.include_router(packages.router)
 app.include_router(wu.router)
+app.include_router(reg.router)
 
 
 # ==========================================
@@ -765,12 +760,21 @@ def _merge_history(stored: list, incoming: list, replace: bool) -> list:
     return sorted(merged.values(), key=lambda h: h.get("date") or "", reverse=True)[:HISTORY_KEEP]
 
 
+def _reg_path_ok(path: str) -> bool:
+    """변경 기록·롤백 경로 검사 (HKLM 경로 또는 'HKU\\<SID>\\경로'), 보호 경로는 거부 (v3.0 P2)"""
+    try:
+        hive, _sid, p = reg_rules.split_hku(path)
+    except reg_rules.RuleError:
+        return False
+    return reg_rules.classify(hive, p)[0] != "deny"
+
+
 def _store_reg_changes(db: Session, agent: Agent, changes: list[dict]):
     added = 0
     for ch in changes[:200]:
         cid = str(ch.get("cid") or "")[:64]
         path = str(ch.get("path") or "")
-        if not cid or not path.upper().startswith(POLICY_ROOT):
+        if not cid or not _reg_path_ok(path):
             continue
         if db.query(RegistryChange.id).filter(RegistryChange.cid == cid).first():
             continue
@@ -808,12 +812,13 @@ def _store_reg_changes(db: Session, agent: Agent, changes: list[dict]):
         ).delete(synchronize_session=False)
 
 
-RESULT_CATEGORY = {"policy": "policy", "reg_rollback": "rollback", "security_check": "security",
+RESULT_CATEGORY = {"policy": "policy", "reg_tamper": "security", "reg_rollback": "rollback", "security_check": "security",
                    "control_signature": "security", "endpoint_queue": "security", "dlp_audit": "security",
                    "security_log": "security",
                    "usb_storage_policy": "security"}
 RESULT_TITLE = {
     "policy": "정책 적용 실패",
+    "reg_tamper": "레지스트리 정책 반복 변조",
     "control_signature": "서명 검증 실패 — 정책·명령 적용 거부",
     "endpoint_queue": "장치 기록 대기열 경고",
     "dlp_audit": "파일 반출 감사 경고",
@@ -926,6 +931,11 @@ def agent_checkin(
         rtype = str(r.get("type"))
         ok = bool(r.get("ok"))
         out = str(r.get("out", ""))
+        if rtype == "reg_query":
+            reg.ingest_query_result(db, agent, r, now)  # 조회 결과는 값 표로 저장 (로그에는 요약만)
+            log_event(db, agent.hostname, f"{'OK' if ok else 'FAIL'} [reg_query #{r.get('qid')}] "
+                                          f"{len(r.get('values') or [])}건 {out[:120]}")
+            continue
         if rtype == "usb_storage_policy":
             mode = str(r.get("mode") or ("block" if agent.usb_storage_blocked else "allow"))
             agent.usb_mode_applied = mode if ok else None
@@ -974,6 +984,8 @@ def agent_checkin(
         wu.ingest_scan(db, agent, req.updates, now)  # UpdateID 기준 메타데이터 + PC별 상태 (v3.0 P1)
     if req.wu_jobs:
         wu.ingest_jobs(db, agent, req.wu_jobs, now)
+    if req.reg_compliance is not None:
+        reg.ingest_compliance(db, agent, req.reg_compliance, now)
     if req.history is not None:
         if req.updates is None:
             update_keys = {r[0] for r in db.query(UpdateObservation.event_key).filter(
@@ -1055,8 +1067,9 @@ def agent_checkin(
         else:
             db.delete(c)
 
-    pol_row = db.query(Policy).filter(Policy.ring == agent.ring).first()
-    pol_items = json.loads(pol_row.items_json) if pol_row else []
+    # 그룹 정책 + PC 전용 정책. 에이전트 1.4 이하에는 처리할 수 있는 항목만 (v3.0 P2)
+    eff = reg.effective_policy(db, agent)
+    pol_items = eff["items"]
 
     rule_map = {}
     rules_rows = db.query(KbRule).filter(KbRule.ring.in_(["*", agent.ring])).all()
@@ -1443,8 +1456,15 @@ def get_dashboard_state(db: Session = Depends(get_db)):
     raw_active = db.query(Agent).filter(Agent.status == "active").order_by(Agent.hostname).all()
     active_agents = [_serialize_agent(a, pol_dict, now) for a in raw_active]
     wu_jobs = wu.active_jobs_by_agent(db, now)
-    for d in active_agents:
+    pc_map = reg.pc_items_map(db)
+    comp = reg.compliance_summary(db)
+    for a, d in zip(raw_active, active_agents):
         d["wu_job"] = wu_jobs.get(d["machine_id"])
+        # 정책 적용 여부 비교 기준: 그룹 + PC 전용 정책, 에이전트 버전에 맞춘 항목 (v3.0 P2)
+        eff = reg.effective_policy(db, a, pol_dict.get(a.ring, {}).get("items", []), pc_map.get(a.machine_id, []))
+        d["target_hash"], d["policy_skipped"] = eff["hash"], eff["skipped"]
+        d["pc_policy_count"] = len(pc_map.get(a.machine_id, []))
+        d["reg_comp"] = comp.get(a.machine_id)
     pending_agents = [
         _serialize_agent(a, pol_dict, now)
         for a in db.query(Agent).filter(Agent.status == "pending").order_by(Agent.last_seen.desc()).all()
@@ -1544,6 +1564,9 @@ def agent_detail(machine_id: str, db: Session = Depends(get_db)):
         "wu_jobs": wu.agent_jobs(db, machine_id),
         "wu_failed": wu.agent_failed_updates(db, machine_id),
         "wu_supports_jobs": wu.supports_jobs(agent),
+        "reg_compliance": reg.agent_compliance(db, machine_id),
+        "pc_policy": reg.agent_pc_items(db, machine_id),
+        "reg2": reg.supports_reg2(agent),
         "registry_changes": [
             {
                 "id": c.id, "ts": c.ts, "source": c.source, "policy_hash": c.policy_hash,
@@ -1603,7 +1626,7 @@ def rollback_registry_change(machine_id: str, change_id: int, db: Session = Depe
     ).first()
     if not ch:
         raise HTTPException(status_code=404, detail="변경 이력을 찾을 수 없습니다.")
-    if not ch.path.upper().startswith(POLICY_ROOT):
+    if not _reg_path_ok(ch.path):
         raise HTTPException(status_code=400, detail="허용되지 않은 레지스트리 경로입니다.")
     if ch.rollback_state == "requested":
         raise HTTPException(status_code=409, detail="이미 롤백을 요청한 항목입니다.")
@@ -1633,6 +1656,7 @@ CMD_LABEL = {
     "report_history": "전체 이력 보고", "reg_rollback": "레지스트리 롤백",
     "pkg_install": "프로그램 설치", "pkg_uninstall": "프로그램 삭제",
     "wu_install": "업데이트 설치 작업", "wu_cancel": "업데이트 작업 취소",
+    "reg_query": "레지스트리 값 조회",
 }
 
 
@@ -1817,34 +1841,15 @@ def change_agent_ring(machine_id: str, req: RingChangeRequest, db: Session = Dep
 
 @app.post("/api/policies", dependencies=ADMIN_ONLY_DEPS)
 def save_policy(req: PolicySaveRequest, db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
-    if len(req.items) > 1000:
-        raise HTTPException(status_code=400, detail="정책 항목은 그룹당 1000개까지 등록할 수 있습니다.")
-    for item in req.items:
-        if not isinstance(item, dict):
-            raise HTTPException(status_code=400, detail="정책 항목 형식이 올바르지 않습니다.")
-        path = str(item.get("path") or "")
-        name = str(item.get("name") or "")
-        op = item.get("op")
-        if (not path.upper().startswith(POLICY_ROOT) or len(path) > 512 or "/" in path or "\\\\" in path
-                or path.endswith("\\") or any(ord(ch) < 32 for ch in path + name) or not name or len(name) > 256):
-            raise HTTPException(status_code=400, detail="레지스트리 경로 또는 값 이름이 허용 범위를 벗어났습니다.")
-        if op == "delete":
-            continue
-        if op not in (None, "") or item.get("type") not in ("DWORD", "SZ"):
-            raise HTTPException(status_code=400, detail="레지스트리 작업 또는 형식이 올바르지 않습니다.")
-        value = item.get("value")
-        if item["type"] == "DWORD":
-            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 4294967295:
-                raise HTTPException(status_code=400, detail="DWORD 값은 0~4294967295 범위의 정수여야 합니다.")
-        elif not isinstance(value, str) or len(value) > 4096 or any(ord(ch) < 32 for ch in value):
-            raise HTTPException(status_code=400, detail="문자열 레지스트리 값은 제어 문자 없이 4096자 이내여야 합니다.")
-    risky = sorted({f"{it.get('path')}\\{it.get('name')}" for it in req.items
-                    if any(r in str(it.get("path") or "").upper() for r in RISKY_POLICY_PATHS)})
-    if risky and not req.confirm_risky:
-        raise HTTPException(status_code=409, detail={
-            "code": "RISKY_POLICY", "items": risky[:20],
-            "message": "보안 기능(백신·방화벽·저장장치 통제·이벤트 로그 등)에 영향을 주는 정책이 포함되어 있습니다. "
-                       "확인 후 다시 저장하세요."})
+    # v3.0 P2: 범용 검사 (HKLM·HKCU, 6가지 형식, 보호 경로 거부, 보안 경로 재확인) — reg_rules.py
+    items = reg.validate_items(req.items, req.confirm_risky)
+    old = db.query(Policy).filter(Policy.ring == req.ring).first()
+    old_items = json.loads(old.items_json) if old else []
+    # 이전 형식 항목은 그대로 두어(정규화로 키만 추가되는 변화 방지) 정책 해시가 불필요하게 바뀌지 않게 한다
+    old_by_key = {reg_rules.item_key(i): i for i in old_items if isinstance(i, dict)}
+    req.items = [old_by_key[reg_rules.item_key(i)]
+                 if reg_rules.item_key(i) in old_by_key and reg_rules.validate_item(old_by_key[reg_rules.item_key(i)]) == i
+                 else i for i in items]
     pol = db.query(Policy).filter(Policy.ring == req.ring).first()
     if not pol:
         pol = Policy(ring=req.ring)

@@ -25,16 +25,15 @@ import endpoint_telemetry
 import dlp_audit
 import wua_com
 import wu_jobs
+import reg_engine
 from wua_engine import (
     NOWIN,
-    apply_registry_item,
     is_reboot_pending,
-    restore_registry_value,
     scan_updates,
     enforce_updates,
 )
 
-AGENT_VER = "1.4.0"  # electron-agent/package.json 의 version 과 맞춰 관리
+AGENT_VER = "1.5.0"  # electron-agent/package.json 의 version 과 맞춰 관리
 CHECKIN_INTERVAL = 20
 # Windows Update 검색은 무거운 작업(CPU·네트워크)이라 주기적으로 하지 않는다.
 # 검색 시점: ① 콘솔이 요청할 때(콘솔 첫 접속 시 자동 1회, [업데이트 다시 검색] 버튼, PC별 [즉시 스캔])
@@ -55,6 +54,8 @@ FILE_AUDIT_INTERVAL = 15     # 파일 반출 기록 수집 주기
 REG_HISTORY_KEEP = 200
 WU_JOBS_FILE = os.path.join(DATA_DIR, "wu_jobs.json")  # Windows 업데이트 설치 작업 (재부팅 후 이어서 보고)
 WU_PROGRESS_PUSH_SEC = 5      # 설치 진행률을 서버에 알리는 최소 간격
+REG_STATE_FILE = os.path.join(DATA_DIR, "reg_policy_state.json")  # 레지스트리 기준 정책·롤백 일시 해제 (v3.0 P2)
+REG_GUARD_INTERVAL = 60       # 레지스트리 정책 차이 점검 주기 (수동 변경 후 1분 이내 재적용)
 
 # 트레이 '진행 중인 작업'에 보여줄 Windows 업데이트 작업 이름 (이력 조회는 표시하지 않음)
 WU_TASK_TITLE = {
@@ -126,6 +127,7 @@ class AgentWorker:
         self.wu_store = wu_jobs.WuJobStore(WU_JOBS_FILE)
         self.mwin: dict = pkg_engine.load_control_state().get("mwin") or {}  # 유지보수 시간대 (서명 확인된 값)
         self.reboot_scheduled: set[int] = set()
+        self.reg = reg_engine.RegEngine(REG_STATE_FILE)  # 범용 레지스트리 정책 엔진 (v3.0 P2)
         self.pending_report: dict | None = None
         self.cmd_results: list[dict] = []
         # SSE 푸시 수신 시 체크인 대기를 즉시 깨우기 위한 이벤트
@@ -425,6 +427,27 @@ class AgentWorker:
         finally:
             self.wu_store.cancel_requested.discard(job_id)
             self.wake_event.set()
+
+    def _reg_guard_loop(self):
+        """레지스트리 정책 차이 점검: 바뀐 값은 되돌리고 기록, 새로 로그인한 사용자에게 HKCU 정책 적용 (v3.0 P2)"""
+        if reg_engine.winreg is None:
+            return
+        while not self.stop_event.wait(REG_GUARD_INTERVAL):
+            try:
+                changes, tamper = self.reg.enforce()
+            except Exception:  # noqa: BLE001
+                log.exception("레지스트리 정책 점검 오류")
+                continue
+            if changes:
+                self._record_reg_changes(changes)
+                drift = [c for c in changes if c["source"] == "drift"]
+                if drift:
+                    log.info("레지스트리 정책 값 %d건이 바뀌어 다시 적용", len(drift))
+            for msg in tamper:
+                with self.lock:
+                    self.cmd_results.append({"type": "reg_tamper", "ok": False, "out": msg[:250]})
+            if changes or tamper or self.reg.compliance_report():
+                self.wake_event.set()
 
     def _wu_tick(self):
         """체크인 주기마다: 시간대 안이면 대기 작업 실행, 재부팅 대기 작업은 설정에 따라 재부팅 예약"""
@@ -833,7 +856,8 @@ class AgentWorker:
         elif ctype == "report_history":
             self._enqueue_job("history_full")
         elif ctype == "reg_rollback":
-            err, change = restore_registry_value(
+            # 정책이 관리하는 값이면 다음 정책 변경 전까지 재적용하지 않는다 (차이 점검이 롤백을 되돌리지 않도록)
+            err, change = self.reg.restore(
                 cpayload.get("path", ""),
                 cpayload.get("name", ""),
                 bool(cpayload.get("restore_exists")),
@@ -850,6 +874,13 @@ class AgentWorker:
                     "ref": cpayload.get("ref"),
                     "out": err or f"{target} 변경 전 값으로 복원 완료",
                 })
+        elif ctype == "reg_query":
+            r = self.reg.query(str(cpayload.get("hive") or "HKLM").upper(), str(cpayload.get("path") or ""),
+                               str(cpayload.get("name") or ""))
+            with self.lock:
+                self.cmd_results.append({"type": "reg_query", "ok": r["ok"], "qid": cpayload.get("qid"),
+                                         "values": r["values"], "out": r["msg"][:250]})
+            self.wake_event.set()
         elif ctype in ("reboot", "shutdown"):
             flag, verb, label = (
                 ("/r", "Rebooting", "Reboot") if ctype == "reboot" else ("/s", "Shutting down", "Shutdown")
@@ -872,6 +903,7 @@ class AgentWorker:
     def run(self):
         threading.Thread(target=self._bg_worker, daemon=True).start()
         threading.Thread(target=self._pkg_worker, daemon=True).start()
+        threading.Thread(target=self._reg_guard_loop, name="AuroEPP-RegGuard", daemon=True).start()
         endpoint_telemetry.start_event_monitor(self.stop_event, self._queue_endpoint_events)
         if sys.platform == "win32":
             threading.Thread(target=self._file_audit_loop, name="AuroEPP-FileAudit", daemon=True).start()
@@ -955,10 +987,13 @@ class AgentWorker:
                     "board_serial": hw_specs.get("board_serial", ""),
                     "ack_supported": True,
                     "acks": ack_payload,
-                    "caps": ["wu_job", "urules", "mwin"],
+                    "caps": ["wu_job", "urules", "mwin", "reg2"],
                 }
                 if wu_payload:
                     body["wu_jobs"] = wu_payload
+                reg_report = self.reg.compliance_report()
+                if reg_report:
+                    body["reg_compliance"] = reg_report
                 if report_payload:
                     body["updates"] = report_payload["updates"]
                     body["history"] = report_payload["history"]
@@ -1039,6 +1074,8 @@ class AgentWorker:
                             self.pending_acks = [c for c in self.pending_acks if c not in set(ack_payload)]
                     if wu_payload:
                         self.wu_store.mark_sent(wu_payload)
+                    if reg_report:
+                        self.reg.mark_sent(reg_report)
 
                     if not res.get("_rejected"):
                         self.global_rules = res.get("rules", [])
@@ -1087,13 +1124,8 @@ class AgentWorker:
                     retry_wait = (pol.get("hash") == policy_fail["hash"]
                                   and time.time() - policy_fail["ts"] < POLICY_RETRY_SEC)
                     if pol.get("hash") and pol["hash"] != applied_hash and not retry_wait:
-                        errs, changes = [], []
-                        for item in pol.get("items", []):
-                            err, change = apply_registry_item(item, pol["hash"])
-                            if err:
-                                errs.append(err)
-                            if change:
-                                changes.append(change)
+                        # 범용 엔진: 모든 형식·HKCU·금지 경로 재확인, 적용 후 기준값으로 보관해 주기적으로 차이 점검
+                        errs, changes = self.reg.set_policy(pol.get("items", []), pol["hash"])
                         self._record_reg_changes(changes)
                         msg = "; ".join(errs)
                         # 같은 정책의 같은 오류는 한 번만 보고하고 10분 뒤에 다시 시도 (알림 반복 방지)

@@ -333,3 +333,72 @@ class MaintWindow(Base):
     grace_min = Column(Integer, default=60)  # 로그인 사용자가 있을 때 재부팅 유예(분)
     auto_reboot = Column(Boolean, default=False)  # 기본은 강제 재부팅하지 않음
     updated_at = Column(Float, default=time.time)
+
+
+# ==========================================================
+# v3.0 P2: 범용 레지스트리 정책 엔진
+# ==========================================================
+class PcPolicy(Base):
+    """PC 전용 레지스트리 정책 (그룹 정책 위에 덮어씀: 같은 하이브·경로·값 이름이면 PC 항목이 우선)"""
+    __tablename__ = "pc_policies"
+
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), primary_key=True)
+    items_json = Column(Text, default="[]")
+    updated_by = Column(String(64), default="")
+    updated_at = Column(Float, default=time.time)
+
+
+class RegTemplate(Base):
+    """관리자가 저장한 레지스트리 정책 템플릿 (기본 템플릿은 코드에 내장 — reg.py)"""
+    __tablename__ = "reg_templates"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(100), nullable=False)
+    description = Column(String(500), default="")
+    items_json = Column(Text, default="[]")
+    created_by = Column(String(64), default="")
+    created_at = Column(Float, default=time.time)
+
+
+class RegCompliance(Base):
+    """PC별 정책 항목 준수 현황 (에이전트 1.5+ 보고, 보고마다 PC 단위로 교체)"""
+    __tablename__ = "reg_compliance"
+
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), primary_key=True)
+    item_key = Column(String(800), primary_key=True)
+    hive = Column(String(8), default="HKLM")
+    path = Column(String(512), default="")
+    name = Column(String(256), default="")
+    # compliant | reapplied(24시간 안에 되돌림) | failed | pending(HKCU 로그온 대기) | suspended(롤백 일시 해제)
+    state = Column(String(16), default="compliant", index=True)
+    msg = Column(String(256), default="")
+    drifts = Column(Integer, default=0)
+    users = Column(Integer, default=0)
+    policy_hash = Column(String(32), default="")
+    checked_at = Column(Float, default=time.time)
+
+
+class RegQuery(Base):
+    """레지스트리 값 수집 조회 요청"""
+    __tablename__ = "reg_queries"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    hive = Column(String(8), default="HKLM")
+    path = Column(String(512), nullable=False)
+    name = Column(String(256), nullable=False)
+    target = Column(String(64), default="*")  # '*' | 링 이름 | 'pcs'
+    target_count = Column(Integer, default=0)
+    skipped = Column(Integer, default=0)  # 구버전 에이전트 등 제외 대수
+    created_by = Column(String(64), default="")
+    created_at = Column(Float, default=time.time, index=True)
+
+
+class RegQueryResult(Base):
+    __tablename__ = "reg_query_results"
+
+    query_id = Column(Integer, ForeignKey("reg_queries.id", ondelete="CASCADE"), primary_key=True)
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), primary_key=True)
+    ok = Column(Boolean, default=True)
+    msg = Column(String(256), default="")
+    values_json = Column(Text, default="[]")
+    received_at = Column(Float, default=time.time)
