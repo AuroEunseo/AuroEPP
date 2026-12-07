@@ -144,6 +144,13 @@ export interface Agent {
   usb_apply_msg?: string;
   /** 임시 허용 종료 시각 (없으면 null) */
   usb_temp_until?: number | null;
+  /** v3.0 P3: 기본 정책(그룹 정책 또는 PC 예외) · PC 예외 여부 · 진행 중 임시 허용 모드 · 에이전트 1.6 이상 여부 */
+  usb_base?: 'allow' | 'readonly' | 'block';
+  usb_exception?: boolean;
+  usb_grant_mode?: '' | 'allow' | 'readonly';
+  usb_grant_until?: number | null;
+  usb2?: boolean;
+  usb_devices?: { label: string; decision: string; why?: string }[];
   /** 메인보드 시리얼 ('미기록' = 제조사가 기록하지 않음) */
   board_serial?: string;
   /** 진행 중이거나 최근(3일) 끝난 업데이트 설치 작업 */

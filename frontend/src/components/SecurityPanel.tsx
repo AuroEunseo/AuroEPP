@@ -92,7 +92,7 @@ export const SecurityPanel: React.FC<{ isAdmin: boolean; onToast: (m: string) =>
         {item('등록 제한', `IP당 분당 ${st.register_per_min}건 · 승인 대기 최대 ${st.max_pending}대`)}
         {item('설치 파일 코드 서명', st.require_signed_packages ? '유효한 서명만 등록' : '서명 확인 후 표시만', false,
           st.require_signed_packages ? ok : undefined)}
-        {item('신규 PC 저장장치 기본 정책', USB[st.default_usb_mode])}
+        {item('저장장치 기본 정책 (그룹 정책 미지정 시)', USB[st.default_usb_mode])}
         {item('PC의 Windows 보안 로그 최대 크기', st.security_log_mb ? `${st.security_log_mb}MB 이상으로 유지` : '관리 안 함',
           false, st.security_log_mb ? ok : warn)}
         {item('에이전트 1.2 미만', `${st.agents_legacy} / ${st.agents_total}대`, false, st.agents_legacy ? warn : ok)}
@@ -146,7 +146,7 @@ export const SecurityPanel: React.FC<{ isAdmin: boolean; onToast: (m: string) =>
               저장
             </button>
           </div>
-          <label>신규 PC 저장장치 기본 정책</label>
+          <label>저장장치 기본 정책 — 그룹 정책을 정하지 않은 그룹에 적용 (그룹별 정책은 장치 보안 › 저장장치 정책)</label>
           <select className="select-dark" value={st.default_usb_mode} disabled={busy}
             onChange={(e) => save({ default_usb_mode: e.target.value })}>
             <option value="allow">허용</option>

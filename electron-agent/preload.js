@@ -13,4 +13,6 @@ contextBridge.exposeInMainWorld('agentApi', {
   copyFingerprint: () => ipcRenderer.invoke('copy-fingerprint'),
   repinServer: () => ipcRenderer.invoke('repin-server'),
   relaunchAdmin: () => ipcRenderer.invoke('relaunch-admin'),
+  usbRequest: (mode, minutes, reason) => ipcRenderer.invoke('usb-request', { mode, minutes, reason }),
+  usbCode: (code) => ipcRenderer.invoke('usb-code', { code }),
 });

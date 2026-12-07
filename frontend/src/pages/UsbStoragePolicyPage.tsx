@@ -1,9 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Clock, HardDrive, Lock, RefreshCw, Search, ShieldCheck, ShieldOff } from 'lucide-react';
+import { Clock, HardDrive, Lock, RefreshCw, Search, ShieldCheck, ShieldOff, Undo2 } from 'lucide-react';
 import { apiFetch, errorMessage } from '../api';
 import { useConsole } from '../context/ConsoleContext';
 import { Agent } from '../types';
 import { STORAGE_MODES, StorageMode, fmtTs, modeClass, modeLabel } from '../utils/deviceSecurity';
+import { UsbRingPolicyPanel } from '../components/usb/UsbRingPolicyPanel';
+import { UsbAllowlistPanel } from '../components/usb/UsbAllowlistPanel';
+import { UsbGrantsPanel } from '../components/usb/UsbGrantsPanel';
+import { PREFILL_KEY, UsbOverview } from '../components/usb/usbUtil';
 
 interface Summary {
   modes: Record<StorageMode, number>;
@@ -20,12 +24,13 @@ const TEMP_OPTIONS = [
   { minutes: 10080, label: '7일' },
 ];
 
-type Filter = 'all' | StorageMode | 'pending';
+type Filter = 'all' | StorageMode | 'pending' | 'exception';
+type Tab = 'policy' | 'allowlist' | 'grants';
 
 const modeIcon = (m: StorageMode, size = 13) =>
   m === 'block' ? <ShieldOff size={size} /> : m === 'readonly' ? <Lock size={size} /> : <ShieldCheck size={size} />;
 
-/** 장치 보안 › 저장장치 정책: PC별 허용 · 읽기 전용 · 차단 · 임시 허용 */
+/** 장치 보안 › 저장장치 정책: 그룹 정책·PC 예외 / 승인 USB 목록 / 임시 허용·요청 (v3.0 P3) */
 export const UsbStoragePolicyPage: React.FC = () => {
   const { state, fetchState, showToast, navigate, lastRefreshed, role } = useConsole();
   const isAdmin = role === 'admin';
@@ -37,14 +42,53 @@ export const UsbStoragePolicyPage: React.FC = () => {
   const [ring, setRing] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [overview, setOverview] = useState<UsbOverview | null>(null);
+  // 파일 반출 기록의 [승인 목록에 추가]로 들어오면 승인 목록 탭을 연다
+  const [tab, setTab] = useState<Tab>(() => {
+    try {
+      return sessionStorage.getItem(PREFILL_KEY) ? 'allowlist' : 'policy';
+    } catch {
+      return 'policy';
+    }
+  });
 
   const loadSummary = useCallback(async () => {
     try {
-      setSummary(await apiFetch<Summary>('/device-security/summary'));
+      const [s, o] = await Promise.all([apiFetch<Summary>('/device-security/summary'), apiFetch<UsbOverview>('/usb/overview')]);
+      setSummary(s);
+      setOverview(o);
     } catch {
       /* 요약은 보조 정보 */
     }
   }, []);
+  const setRingPolicy = async (ring: string, mode: StorageMode) => {
+    const r = overview?.rings.find((x) => x.ring === ring);
+    const what = mode === 'block' ? '연결 중인 USB·SD 디스크는 즉시 비활성화됩니다.'
+      : mode === 'readonly' ? '파일 열기만 되고 복사·저장·삭제는 막힙니다.' : '저장장치 제한을 해제합니다.';
+    if (!confirm(`그룹 ${ring} (PC ${r?.pcs ?? 0}대, 예외 ${r?.exceptions ?? 0}대 제외)의 저장장치 정책을 '${modeLabel(mode)}'(으)로 바꿉니다.\n${what}\n계속할까요?`)) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ changed: number }>(`/usb/policies/${encodeURIComponent(ring)}`, { mode }, 'PUT');
+      showToast(`✓ ${ring} 그룹 정책 '${modeLabel(mode)}' — PC ${res.changed}대 변경`);
+      await fetchState();
+      loadSummary();
+    } catch (e) {
+      alert(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const followGroup = async (a: Agent) => {
+    const ringMode = overview?.rings.find((x) => x.ring === a.ring)?.mode;
+    if (!confirm(`${a.hostname} 의 PC 예외를 해제하고 그룹 ${a.ring} 정책('${modeLabel(ringMode)}')을 따르게 할까요?`)) return;
+    try {
+      await apiFetch(`/usb/pc/${encodeURIComponent(a.machine_id)}`, { mode: null }, 'PUT');
+      await fetchState();
+      loadSummary();
+    } catch (e) {
+      alert(errorMessage(e));
+    }
+  };
   useEffect(() => {
     loadSummary();
   }, [loadSummary, lastRefreshed]);
@@ -56,7 +100,7 @@ export const UsbStoragePolicyPage: React.FC = () => {
     const q = query.trim().toLowerCase();
     return [...state.agents]
       .filter((a) => !ring || a.ring === ring)
-      .filter((a) => filter === 'all' || (filter === 'pending' ? isPending(a) : modeOf(a) === filter))
+      .filter((a) => filter === 'all' || (filter === 'pending' ? isPending(a) : filter === 'exception' ? a.usb_exception : modeOf(a) === filter))
       .filter((a) => !q || `${a.hostname} ${a.ip} ${a.board_serial || ''} ${a.machine_id}`.toLowerCase().includes(q))
       .sort((a, b) => a.hostname.localeCompare(b.hostname));
   }, [state.agents, query, ring, filter]);
@@ -76,7 +120,8 @@ export const UsbStoragePolicyPage: React.FC = () => {
         : mode === 'readonly'
           ? '저장장치를 읽기 전용으로 바꿉니다. 파일 열기는 되지만 복사·저장·삭제는 막힙니다.'
           : '저장장치 제한을 해제하고 원래 설정으로 되돌립니다.';
-    if (!confirm(`${target}: ${what}\n계속할까요?`)) return;
+    const scope = minutes ? '' : '\n(PC 예외로 저장 — 그룹 정책이 바뀌어도 이 값을 유지합니다. 되돌리려면 [그룹 정책] 버튼)';
+    if (!confirm(`${target}: ${what}${scope}\n계속할까요?`)) return;
     setBusy(true);
     const results = await Promise.allSettled(
       ids.map((id) => apiFetch(`/agents/${encodeURIComponent(id)}/usb-storage`, { mode, minutes: minutes || undefined }, 'PUT'))
@@ -118,8 +163,8 @@ export const UsbStoragePolicyPage: React.FC = () => {
         <div>
           <h2 className="page-title">저장장치 정책</h2>
           <p className="page-desc">
-            USB 디스크·외장 SSD·SD 카드·휴대폰(MTP)·CD/DVD 같은 이동식 저장장치를 PC별로 허용 · 읽기 전용 · 차단합니다.
-            키보드·마우스 등 일반 USB 기기는 영향을 받지 않습니다.
+            USB 디스크·외장 SSD·SD 카드·휴대폰(MTP)·CD/DVD 같은 이동식 저장장치를 그룹 정책과 PC 예외로 허용 · 읽기 전용 · 차단하고,
+            승인 USB 와 임시 허용으로 필요한 만큼만 엽니다. 키보드·마우스·블루투스·프린터는 영향을 받지 않습니다.
           </p>
         </div>
         <button onClick={() => { fetchState(); loadSummary(); }} className="btn btn-ghost">
@@ -135,6 +180,26 @@ export const UsbStoragePolicyPage: React.FC = () => {
           '차단된 연결 · 파일 쓰기 기록 →', 'var(--accent-text)', () => navigate('device-file-logs'))}
       </div>
 
+      <div className="chip-group usb-tabs" style={{ margin: '4px 0 14px' }}>
+        {([['policy', '그룹 정책 · PC 예외'], ['allowlist', `승인 USB 목록${overview?.allowlist ? ` (${overview.allowlist})` : ''}`],
+          ['grants', `임시 허용 · 요청${overview?.requested ? ` — 대기 ${overview.requested}` : ''}`]] as [Tab, string][]).map(([k, l]) => (
+          <button key={k} className={`chip ${tab === k ? 'on' : ''} ${k === 'grants' && overview?.requested ? 'attn' : ''}`} onClick={() => setTab(k)}>{l}</button>
+        ))}
+        {!!overview?.tamper_day && (
+          <button className="chip attn" onClick={() => navigate('device-file-logs')}>변조·외부 차단 의심 24시간 {overview.tamper_day}건 →</button>
+        )}
+      </div>
+
+      {tab === 'allowlist' && (
+        <UsbAllowlistPanel agents={state.agents} rings={Object.keys(state.policies)} isAdmin={isAdmin}
+          onChanged={loadSummary} showToast={showToast} />
+      )}
+      {tab === 'grants' && (
+        <UsbGrantsPanel agents={state.agents} onChanged={() => { fetchState(); loadSummary(); }} showToast={showToast} />
+      )}
+      {tab === 'policy' && <UsbRingPolicyPanel overview={overview} isAdmin={isAdmin} busy={busy} onSet={setRingPolicy} />}
+      {tab === 'policy' && (
+
       <section className="glass-card panel">
         <div className="toolbar">
           <div className="search-box">
@@ -146,7 +211,7 @@ export const UsbStoragePolicyPage: React.FC = () => {
             {rings.map((r) => <option key={r} value={r}>{r}</option>)}
           </select>
           <div className="chip-group">
-            {([['all', '전체'], ['block', '차단'], ['readonly', '읽기 전용'], ['allow', '허용'], ['pending', '적용 대기']] as [Filter, string][]).map(([k, l]) => (
+            {([['all', '전체'], ['block', '차단'], ['readonly', '읽기 전용'], ['allow', '허용'], ['exception', 'PC 예외'], ['pending', '적용 대기']] as [Filter, string][]).map(([k, l]) => (
               <button key={k} className={`chip ${filter === k ? 'on' : ''}`} onClick={() => setFilter(k)}>{l}</button>
             ))}
           </div>
@@ -202,9 +267,15 @@ export const UsbStoragePolicyPage: React.FC = () => {
                       <span className={`badge ${modeClass(mode)}`} style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}>
                         {modeIcon(mode, 11)} {modeLabel(mode)}
                       </span>
+                      <div className="cell-sub">
+                        {a.usb_exception
+                          ? <span style={{ color: '#7c3aed' }}>PC 예외 (그룹 {a.ring}: {modeLabel(overview?.rings.find((x) => x.ring === a.ring)?.mode)})</span>
+                          : '그룹 정책'}
+                        {a.usb2 === false && ' · 에이전트 1.6 미만'}
+                      </div>
                       {a.usb_temp_until && (
                         <div className="cell-sub" style={{ color: '#d97706' }}>
-                          <Clock size={10} /> 임시 허용 ~ {fmtTs(a.usb_temp_until)}
+                          <Clock size={10} /> 임시 {a.usb_grant_mode === 'readonly' ? '읽기 전용' : '허용'} ~ {fmtTs(a.usb_temp_until)}
                         </div>
                       )}
                     </td>
@@ -222,10 +293,14 @@ export const UsbStoragePolicyPage: React.FC = () => {
                       )}
                     </td>
                     <td style={{ textAlign: 'right' }}>
+                      {a.usb_exception && (
+                        <button className="btn btn-ghost" style={{ marginRight: 6 }} disabled={busy} title="PC 예외 해제 → 그룹 정책 따르기"
+                          onClick={() => followGroup(a)}><Undo2 size={12} /> 그룹 정책</button>
+                      )}
                       <div className="seg">
                         {STORAGE_MODES.map((m) => (
-                          <button key={m.key} disabled={busy || (mode === m.key && !a.usb_temp_until) || !canSet(m.key)}
-                            title={canSet(m.key) ? m.desc : `${m.desc} (관리자 전용)`}
+                          <button key={m.key} disabled={busy || (mode === m.key && !a.usb_temp_until && !!a.usb_exception) || !canSet(m.key)}
+                            title={`${canSet(m.key) ? m.desc : `${m.desc} (관리자 전용)`} — 이 PC만 다르게 (PC 예외)`}
                             className={`seg-btn ${mode === m.key ? `on ${m.key}` : ''}`}
                             onClick={() => apply(m.key, [a.machine_id])}>
                             {m.label}
@@ -243,10 +318,11 @@ export const UsbStoragePolicyPage: React.FC = () => {
           </table>
         </div>
         <p className="page-desc" style={{ marginTop: 12 }}>
-          꺼져 있는 PC는 다음 연결 때 적용됩니다. 정책과 관계없이 이동식 저장장치의 연결·분리와 파일 쓰기·삭제는 모두
+          PC별 버튼은 그 PC만 다르게 두는 'PC 예외'입니다. 꺼져 있는 PC는 다음 연결 때 적용됩니다. 정책과 관계없이 이동식 저장장치의 연결·분리와 파일 쓰기·삭제는 모두
           <a className="link" onClick={() => navigate('device-file-logs')}> 파일 반출 기록</a>에 남습니다.
         </p>
       </section>
+      )}
     </>
   );
 };

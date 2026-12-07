@@ -141,7 +141,10 @@ export const DashboardPage: React.FC = () => {
             <div className="mini-stat" onClick={() => navigate('device-usb-policy')}>
               <span className="l">정책 적용 대기</span>
               <span className="v" style={{ color: dev.pending ? '#d97706' : 'var(--text-primary)' }}>{dev.pending}대</span>
-              <span className="s">{dev.temporary ? `임시 허용 중 ${dev.temporary}대` : '꺼진 PC는 다음 연결 시 적용'}</span>
+              <span className="s">
+                {dev.requested ? `USB 사용 요청 대기 ${dev.requested}건 · ` : ''}
+                {dev.temporary ? `임시 허용 중 ${dev.temporary}대` : '꺼진 PC는 다음 연결 시 적용'}
+              </span>
             </div>
             <div className="mini-stat" onClick={() => navigate('device-file-logs')}>
               <span className="l">저장장치 연결 (24시간)</span>

@@ -54,6 +54,13 @@ class Agent(Base):
     usb_temp_prev = Column(String(16), default="", server_default="")  # 임시 허용 종료 후 돌아갈 모드
     usb_apply_msg = Column(String(256), default="", server_default="")  # 마지막 정책 적용 실패 사유 (성공 시 빈 값)
     board_serial = Column(String(128), default="", server_default="")  # 메인보드 시리얼
+    # v3.0 P3 USB: usb_mode 는 '기본 정책'(그룹 정책 또는 PC 예외). 임시 허용은 usb_grants 표 (아래는 빠른 조회용 요약)
+    usb_exception = Column(Boolean, default=False, server_default="0")  # True 면 그룹 정책 대신 usb_mode 고정
+    usb_grant_mode = Column(String(16), default="", server_default="")  # 진행 중 임시 허용 중 가장 넓은 모드
+    usb_grant_until = Column(Float, nullable=True)
+    usb_ocode_key = Column(String(64), default="", server_default="")  # 오프라인 코드용 PC 비밀키 (hex)
+    usb_state_json = Column(Text, default="", server_default="")  # 에이전트가 보고한 장치 판정 요약
+    usb_state_ts = Column(Float, nullable=True)
 
     commands = relationship("AgentCommand", back_populates="agent", cascade="all, delete-orphan")
     reg_changes = relationship("RegistryChange", back_populates="agent", cascade="all, delete-orphan")
@@ -402,3 +409,70 @@ class RegQueryResult(Base):
     msg = Column(String(256), default="")
     values_json = Column(Text, default="[]")
     received_at = Column(Float, default=time.time)
+
+
+# ============================================================ v3.0 P3 USB 저장매체
+class UsbRingPolicy(Base):
+    """그룹(배포 링)별 기본 저장장치 정책 (U1). PC 예외가 없으면 이 값을 따른다"""
+    __tablename__ = "usb_ring_policies"
+
+    ring = Column(String(32), primary_key=True)
+    mode = Column(String(16), default="block")  # allow | readonly | block
+    updated_by = Column(String(64), default="")
+    updated_at = Column(Float, default=time.time)
+
+
+class UsbAllow(Base):
+    """승인 USB 목록 (U2): VID·PID·(시리얼) 일치 장치는 그룹·PC 정책이 차단이어도 지정 모드로 허용"""
+    __tablename__ = "usb_allowlist"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    vid = Column(String(4), nullable=False)
+    pid = Column(String(4), nullable=False)
+    serial = Column(String(128), default="")  # 빈 값 = 같은 모델 전체
+    label = Column(String(64), default="")
+    mode = Column(String(16), default="allow")  # allow | readonly
+    scope = Column(String(8), default="all")  # all | ring | pc
+    target = Column(String(64), default="")  # 링 이름 또는 machine_id
+    note = Column(String(200), default="")
+    created_by = Column(String(64), default="")
+    created_at = Column(Float, default=time.time)
+
+
+class UsbGrant(Base):
+    """임시 허용·사용 요청 (U3·U4·U6). requested → active → expired | revoked, requested → rejected"""
+    __tablename__ = "usb_grants"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), index=True)
+    hostname = Column(String(128), default="")
+    mode = Column(String(16), default="allow")  # allow | readonly
+    minutes = Column(Integer, default=60)
+    state = Column(String(16), default="requested", index=True)
+    source = Column(String(16), default="console")  # console | request | offline
+    reason = Column(String(200), default="")
+    requested_user = Column(String(64), default="")  # 요청한 Windows 계정 (운영자에게는 가려서 표시)
+    rid = Column(String(40), default="", index=True)  # 에이전트 요청 ID · 오프라인 코드 ID (중복 방지)
+    start = Column(Float, nullable=True)
+    end = Column(Float, nullable=True)
+    decided_by = Column(String(64), default="")
+    decided_at = Column(Float, nullable=True)
+    note = Column(String(200), default="")  # 거부·회수 사유
+    created_at = Column(Float, default=time.time, index=True)
+
+
+class UsbOfflineCode(Base):
+    """오프라인 코드 발급 이력 (U6). 코드 자체는 저장하지 않는다 (발급 화면에서 한 번만 표시)"""
+    __tablename__ = "usb_offline_codes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), index=True)
+    hostname = Column(String(128), default="")
+    mode = Column(String(16), default="allow")
+    minutes = Column(Integer, default=60)
+    code_key = Column(String(32), default="", index=True)  # 발급 시각(시간):nonce — 사용 보고와 맞춰 봄
+    reason = Column(String(200), default="")
+    issued_by = Column(String(64), default="")
+    issued_at = Column(Float, default=time.time)
+    valid_until = Column(Float, nullable=True)
+    used_at = Column(Float, nullable=True)

@@ -3,12 +3,13 @@ import { Download, FileOutput, RefreshCw, Search } from 'lucide-react';
 import { apiFetch, errorMessage } from '../api';
 import { useConsole } from '../context/ConsoleContext';
 import { CATEGORY_LABEL, EndpointRow, describeEndpoint, downloadCsv, eventLabel, eventTone, fmtTs } from '../utils/deviceSecurity';
+import { putPrefill } from '../components/usb/usbUtil';
 
 type Cat = 'file_transfer' | 'removable_storage' | 'network' | 'all';
 
 /** 장치 보안 › 파일 반출 기록: 이동식 저장장치 파일 쓰기·삭제, 저장장치 연결/차단, 네트워크 연결 기록 */
 export const DeviceLogsPage: React.FC = () => {
-  const { state, role } = useConsole();
+  const { state, role, navigate } = useConsole();
   const isAdmin = role === 'admin';
   const [meta, setMeta] = useState<{ masked?: boolean; latency?: Record<string, string> }>({});
   const [range, setRange] = useState<'all' | '1' | '7' | '30' | 'custom'>('7');
@@ -132,7 +133,17 @@ export const DeviceLogsPage: React.FC = () => {
                     <span className={`badge ${eventTone(r.category, r.event)}`}>{eventLabel(r.category, r.event)}</span>
                     {cat === 'all' && <div className="cell-sub">{CATEGORY_LABEL[r.category]}</div>}
                   </td>
-                  <td className="path">{describeEndpoint(r)}</td>
+                  <td className="path">
+                    {describeEndpoint(r)}
+                    {isAdmin && r.category === 'removable_storage' && r.details.vid && r.details.pid && ['connected', 'blocked', 'readonly'].includes(r.event) && (
+                      <button className="btn btn-ghost usb-add-allow" title="이 장치를 승인 USB 목록에 추가"
+                        onClick={() => {
+                          putPrefill({ vid: r.details.vid, pid: r.details.pid, serial: r.details.usb_serial || '',
+                            label: r.details.model || '', machine_id: r.machine_id });
+                          navigate('device-usb-policy');
+                        }}>승인 목록에 추가</button>
+                    )}
+                  </td>
                   <td className="cell-sub" style={{ display: 'table-cell' }}>
                     {r.details.user || '-'}
                     {r.details.process && <div>{r.details.process}</div>}

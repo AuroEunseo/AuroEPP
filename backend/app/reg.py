@@ -154,6 +154,9 @@ def effective_items(ring_items: list, pc_items: list, reg2: bool) -> tuple[list,
     PC 전용 항목이 없고 모든 항목이 이전 형식이면 저장된 목록을 그대로 돌려줘 정책 해시가 이전과 같게 유지된다.
     """
     items = list(ring_items or [])
+    if any(reg_rules.usb_owned(i) for i in items):
+        # v3.0 P3: 저장장치 정책 키는 USB 기능이 관리 → 예전에 저장된 항목은 보내지 않음 (서로 덮어쓰기 방지)
+        items = [i for i in items if not reg_rules.usb_owned(i)]
     if pc_items:
         pc_keys = {reg_rules.item_key(i) for i in pc_items}
         items = [i for i in items if reg_rules.item_key(i) not in pc_keys] + list(pc_items)

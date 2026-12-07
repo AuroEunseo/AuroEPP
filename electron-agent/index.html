@@ -66,7 +66,8 @@
 
   main { flex: 1; overflow-y: auto; padding: 22px 24px; }
   .view { display: none; }
-  body[data-view="home"] #v-home, body[data-view="store"] #v-store, body[data-view="server"] #v-server { display: block; }
+  body[data-view="home"] #v-home, body[data-view="store"] #v-store, body[data-view="server"] #v-server,
+  body[data-view="usb"] #v-usb { display: block; }
 
   /* 메인 */
   .hello { font-size: 13px; color: #94a3b8; margin-bottom: 18px; }
@@ -166,6 +167,22 @@
   .tag.up { background: rgba(56,189,248,0.16); color: #7dd3fc; }
   .tag.appr { background: rgba(148,163,184,0.14); color: #94a3b8; }
   .empty, .error { text-align: center; padding: 50px 10px; font-size: 13px; color: #64748b; }
+
+  /* USB 사용 (v3.0 P3) */
+  .policy.click { cursor: pointer; }
+  .policy.click:hover { border-color: #38bdf8; }
+  select {
+    background: #060a12; border: 1px solid rgba(148,163,184,0.3); border-radius: 8px; padding: 9px 11px; color: #fff; font-size: 13px;
+  }
+  .usb-now { display: flex; align-items: center; gap: 12px; }
+  .usb-now .pb { margin-left: 0; font-size: 11.5px; font-weight: 700; padding: 4px 10px; border-radius: 999px; white-space: nowrap; }
+  .usb-row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+  .usb-row .grow { flex: 1; min-width: 200px; }
+  .code-in { letter-spacing: 2px; text-transform: uppercase; }
+  .req { display: flex; justify-content: space-between; gap: 10px; padding: 9px 0; border-top: 1px solid rgba(148,163,184,0.12); font-size: 12.5px; }
+  .req:first-child { border-top: none; }
+  .req .st { font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+  .st.requested, .st.local { color: #fbbf24; } .st.active { color: #34d399; } .st.rejected { color: #fb7185; } .st.expired, .st.revoked { color: #94a3b8; }
   .error { color: #fb7185; }
 </style>
 </head>
@@ -213,7 +230,7 @@
           <div class="s" id="homeServer"><span class="dot"></span>확인 중...</div>
         </button>
       </div>
-      <div class="policy" title="회사 보안 정책은 관리자가 콘솔에서 설정합니다">
+      <div class="policy click" title="USB 사용 요청 · 오프라인 코드 입력" onclick="go('usb')">
         <div class="pi">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         </div>
@@ -243,6 +260,43 @@
       </div>
       <div id="list"><div class="empty">목록을 불러오는 중...</div></div>
       <div class="foot">'승인 필요' 프로그램은 관리자가 승인한 뒤 설치가 시작됩니다. 진행 상황은 오른쪽 위 알림에서 볼 수 있습니다.</div>
+    </section>
+
+    <!-- USB 사용 (v3.0 P3) -->
+    <section class="view" id="v-usb">
+      <div class="card">
+        <div class="card-title">지금 이 PC의 이동식 저장장치</div>
+        <div class="usb-now">
+          <span class="pb unknown" id="usbBadge">확인 중</span>
+          <div>
+            <div id="usbDesc" style="font-size:12.5px;">회사 보안 정책을 확인하는 중입니다.</div>
+            <div id="usbTemp" style="font-size:12px; color:#fbbf24; margin-top:3px;"></div>
+          </div>
+        </div>
+        <div class="muted" id="usbAllow" style="padding-bottom:0"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">USB 사용 요청</div>
+        <div class="usb-row">
+          <div><label>사용 방식</label>
+            <select id="reqMode"><option value="readonly">읽기 전용 (파일 열기만)</option><option value="allow">쓰기 포함 사용</option></select></div>
+          <div><label>기간</label>
+            <select id="reqMin"><option value="60">1시간</option><option value="240" selected>4시간</option><option value="480">8시간</option><option value="1440">1일</option><option value="4320">3일</option></select></div>
+          <div class="grow"><label>사유 (관리자에게 전달)</label><input id="reqReason" maxlength="200" placeholder="예: 고객사 발표 자료 수령" /></div>
+          <button class="btn" id="reqBtn" onclick="sendUsbRequest()">요청 보내기</button>
+        </div>
+        <div id="reqMsg" class="msg"></div>
+        <div id="reqList"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">오프라인 코드 (서버에 연결할 수 없을 때)</div>
+        <div class="usb-row">
+          <div class="grow"><label>관리자에게 받은 18자리 코드</label><input id="codeIn" class="mono code-in" maxlength="24" placeholder="XXXXXX-XXXXXX-XXXXXX" /></div>
+          <button class="btn" onclick="sendUsbCode()">코드 확인</button>
+        </div>
+        <div id="codeMsg" class="msg"></div>
+        <div class="muted" style="padding-bottom:0">코드는 이 PC에서만, 한 번만 쓸 수 있습니다. 기간이 끝나면 자동으로 원래 정책으로 돌아갑니다.</div>
+      </div>
     </section>
 
     <!-- 서버 연결 관리 -->
@@ -290,7 +344,7 @@
 
 <script>
   const api = window.agentApi;
-  const TITLES = { home: 'AURORA Endpoint Agent', store: '프로그램 설치', server: '서버 연결 관리' };
+  const TITLES = { home: 'AURORA Endpoint Agent', store: '프로그램 설치', server: '서버 연결 관리', usb: 'USB 사용' };
   const ACTIVE = ['queued', 'sent', 'downloading', 'installing'];
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmtSize = (n) => n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.ceil(n / 1024) + ' KB';
@@ -299,13 +353,13 @@
 
   // ---------------- 화면 전환 (메인 / 프로그램 설치 / 서버 연결 관리) ----------------
   function go(v) {
-    view = ['home', 'store', 'server'].includes(v) ? v : 'home';
+    view = ['home', 'store', 'server', 'usb'].includes(v) ? v : 'home';
     document.body.dataset.view = view;
     document.getElementById('title').textContent = TITLES[view];
     if (location.hash.slice(1) !== view) history.replaceState(null, '', '#' + view);
     closePanel();
     if (view === 'store') document.getElementById('q').focus();
-    if (view === 'server') loadState();
+    if (view === 'server' || view === 'usb') loadState();
     loadCatalog();
   }
   if (api.onNavigate) api.onNavigate(go);
@@ -379,6 +433,7 @@
     badge.className = 'pb ' + (p ? s.storageMode : 'unknown');
     badge.textContent = p ? p[0] : '확인 중';
     document.getElementById('policyDesc').textContent = p ? p[1] : '서버에 연결되면 회사 보안 정책이 표시됩니다.';
+    renderUsb(s, POLICY);
     tokenFp = s.identity.token_fp || '';
     document.getElementById('stFp').textContent = tokenFp || '-';
     document.getElementById('limitedCard').style.display = s.limited ? '' : 'none';
@@ -392,6 +447,48 @@
     if (document.activeElement !== document.getElementById('serverIp')) document.getElementById('serverIp').value = s.config.server_ip || '127.0.0.1';
     if (document.activeElement !== document.getElementById('serverPort')) document.getElementById('serverPort').value = s.config.server_port || 1557;
   }
+  // ---------------- USB 사용 (v3.0 P3) ----------------
+  const DUR = (m) => m % 1440 === 0 ? `${m / 1440}일` : m % 60 === 0 ? `${m / 60}시간` : `${m}분`;
+  const REQ_STATE = { requested: '승인 대기', active: '승인됨', rejected: '거부', expired: '종료', revoked: '회수', local: '전송 대기' };
+  function renderUsb(s, POLICY) {
+    const u = s.usb;
+    const mode = (u && u.mode) || s.storageMode;
+    const p = POLICY[mode];
+    const badge = document.getElementById('usbBadge');
+    badge.className = 'pb ' + (p ? mode : 'unknown');
+    badge.textContent = p ? p[0] : '확인 중';
+    document.getElementById('usbDesc').textContent = p ? p[1] : '서버에 연결되면 회사 보안 정책이 표시됩니다.';
+    const g = u && u.grants && u.grants[0];
+    const left = g ? Math.max(0, g.until - Date.now() / 1000) : 0;
+    document.getElementById('usbTemp').textContent = g && left > 0
+      ? `임시 ${g.mode === 'allow' ? '사용' : '읽기 전용'} 허용 중 · ${left >= 3600 ? Math.floor(left / 3600) + '시간 ' : ''}${Math.ceil((left % 3600) / 60)}분 남음 (${new Date(g.until * 1000).toLocaleString('ko-KR')}까지) — 끝나면 자동으로 원래 정책으로 돌아갑니다.`
+      : '';
+    document.getElementById('usbAllow').textContent = u && u.allow_count ? `회사에서 승인한 USB ${u.allow_count}종은 정책과 관계없이 사용할 수 있습니다.` : '';
+    const rows = [...((u && u.pending_local) || []).map((r) => ({ ...r, state: 'local' })), ...((u && u.requests) || [])];
+    document.getElementById('reqList').innerHTML = rows.length ? rows.slice(0, 6).map((r) => `
+      <div class="req"><div>${r.mode === 'allow' ? '쓰기 포함' : '읽기 전용'} · ${DUR(r.minutes || 0)} <span style="color:#64748b">${r.ts ? new Date(r.ts * 1000).toLocaleString('ko-KR') : ''}</span>
+        ${r.note ? `<div style="color:#94a3b8; font-size:11.5px; margin-top:2px">${esc(r.note)}</div>` : ''}</div>
+        <span class="st ${esc(r.state)}">${REQ_STATE[r.state] || esc(r.state)}</span></div>`).join('') : '';
+    document.getElementById('reqBtn').disabled = !(u && u.v2);
+    if (!(u && u.v2)) say('reqMsg', null, '관제 서버·에이전트가 이 기능을 지원하면(v3.4 이상) 요청할 수 있습니다.');
+  }
+  async function sendUsbRequest() {
+    const reason = document.getElementById('reqReason').value.trim();
+    if (reason.length < 2) return say('reqMsg', false, '사용 사유를 입력하세요.');
+    const r = await api.usbRequest(document.getElementById('reqMode').value, document.getElementById('reqMin').value, reason);
+    say('reqMsg', r.ok, r.message);
+    if (r.ok) document.getElementById('reqReason').value = '';
+    loadState();
+  }
+  async function sendUsbCode() {
+    const code = document.getElementById('codeIn').value.trim();
+    if (!code) return say('codeMsg', false, '코드를 입력하세요.');
+    const r = await api.usbCode(code);
+    say('codeMsg', r.ok, r.message);
+    if (r.ok) document.getElementById('codeIn').value = '';
+    loadState();
+  }
+
   function say(id, ok, text) {
     const m = document.getElementById(id);
     m.style.color = ok == null ? '#38bdf8' : ok ? '#34d399' : '#fb7185';

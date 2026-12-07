@@ -4,7 +4,7 @@
         현재 상태를 조회하고 직전 스냅샷과 비교해 변경분만 이벤트로 만든다.
         알림 등록에 실패한 PC에서는 15초마다 조회한다.
 - 대상: USB 버스 디스크(UAS 방식 USB SSD 포함), SD 카드, 휴대폰·카메라(MTP/WPD)
-- 정책:
+- 정책 (v3.0 P3 부터 장치별 판정: usb_control 이 승인 목록·임시 허용을 반영해 장치마다 결정):
     allow    — 회사 정책으로 바꾼 값을 모두 원래대로 되돌린다.
     readonly — 이동식 디스크·휴대 기기·CD/DVD 쓰기 거부 정책 + USB 디스크 읽기 전용 속성
     block    — 모든 이동식 저장장치 접근 거부 정책(Deny_All) + 연결된 USB·SD 디스크 장치 비활성화
@@ -45,7 +45,23 @@ POLICY_VALUES = {
                  (CLASS_WPD_1, "Deny_Write"), (CLASS_WPD_2, "Deny_Write")],
     "block": [("", "Deny_All")],
 }
-ALL_MANAGED = sorted({v for vals in POLICY_VALUES.values() for v in vals})
+# 승인 목록이 있는 PC (v3.0 P3): 이동식 디스크 클래스 전체를 막는 값은 쓰지 않는다.
+# 클래스 정책은 장치를 가리지 않으므로, USB·SD 디스크는 장치별로 비활성화·읽기 전용 처리해
+# 승인된 장치만 열어 둔다. 휴대 기기(MTP)·CD/DVD 는 승인 목록 대상이 아니라 클래스 정책을 그대로 쓴다.
+POLICY_VALUES_DEVICE = {
+    "allow": [],
+    "readonly": [(CLASS_CDROM, "Deny_Write"), (CLASS_WPD_1, "Deny_Write"), (CLASS_WPD_2, "Deny_Write")],
+    "block": [(CLASS_CDROM, "Deny_Read"), (CLASS_CDROM, "Deny_Write"),
+              (CLASS_WPD_1, "Deny_Read"), (CLASS_WPD_1, "Deny_Write"),
+              (CLASS_WPD_2, "Deny_Read"), (CLASS_WPD_2, "Deny_Write")],
+}
+ALL_MANAGED = sorted({v for table in (POLICY_VALUES, POLICY_VALUES_DEVICE) for vals in table.values() for v in vals})
+
+
+def policy_plan(mode: str, has_allow: bool = False) -> list[tuple[str, str]]:
+    """이 모드에서 '1'이어야 하는 정책값 목록"""
+    return list((POLICY_VALUES_DEVICE if has_allow else POLICY_VALUES).get(mode, []))
+
 
 CM_DISABLE_ABSOLUTE = 0x1
 CM_DISABLE_UI_NOT_OK = 0x4
@@ -110,6 +126,16 @@ ConvertTo-Json -InputObject $rows -Compress
 # (UAS 방식 USB SSD 는 Win32_DiskDrive 에서 InterfaceType 이 SCSI 로 보이므로 BusType 기준으로 판단)
 PS_STORAGE = r"""
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
+function UsbParent([string]$id) {
+  # 디스크 → (UAS·USBSTOR) → USB\VID_xxxx&PID_xxxx\시리얼 까지 부모 장치를 따라 올라간다 (승인 목록 판정용)
+  $p = $id
+  for ($i = 0; $i -lt 4 -and $p; $i++) {
+    try { $p = [string](Get-PnpDeviceProperty -InstanceId $p -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop).Data }
+    catch { return '' }
+    if ($p -like 'USB\VID_*') { return $p }
+  }
+  return ''
+}
 $out = @()
 $drives = @{}
 Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object { $drives[[int]$_.Index] = $_ }
@@ -128,12 +154,26 @@ Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_Disk -
       size_gb = [math]::Round($disk.Size / 1GB, 1)
       read_only = [bool]$disk.IsReadOnly
       drives = ($letters -join ',')
+      usb_parent = $(if ($d.PNPDeviceID) { UsbParent ([string]$d.PNPDeviceID) } else { '' })
+      cm_error = [int]$d.ConfigManagerErrorCode
+    }
+  }
+# 연결은 됐지만 동작하지 않는 USB 디스크 (비활성화·드라이버 차단 등) — 외부 제품 차단 의심 판단에 사용
+Get-CimInstance Win32_PnPEntity -Filter "PNPClass='DiskDrive' AND ConfigManagerErrorCode<>0" -ErrorAction SilentlyContinue |
+  Where-Object { $_.PNPDeviceID -like 'USBSTOR\*' -or $_.PNPDeviceID -like 'SCSI\*' } | ForEach-Object {
+    $parent = UsbParent ([string]$_.PNPDeviceID)
+    if ($parent) {
+      $out += [pscustomobject]@{ kind = 'usb_disk'; model = [string]$_.Name; serial = '';
+        device_id = [string]$_.PNPDeviceID; disk_number = -1; size_gb = 0; read_only = $false; drives = '';
+        usb_parent = $parent; cm_error = [int]$_.ConfigManagerErrorCode }
     }
   }
 Get-CimInstance Win32_PnPEntity -Filter "PNPClass='WPD'" -ErrorAction SilentlyContinue |
   Where-Object { $_.Status -eq 'OK' } | ForEach-Object {
     $out += [pscustomobject]@{ kind = 'portable'; model = [string]$_.Name; serial = '';
-      device_id = [string]$_.PNPDeviceID; disk_number = -1; size_gb = 0; read_only = $false; drives = '' }
+      device_id = [string]$_.PNPDeviceID; disk_number = -1; size_gb = 0; read_only = $false; drives = '';
+      usb_parent = $(if ($_.PNPDeviceID -like 'USB\VID_*') { [string]$_.PNPDeviceID } else { UsbParent ([string]$_.PNPDeviceID) });
+      cm_error = 0 }
   }
 ConvertTo-Json -InputObject @($out) -Compress
 """
@@ -162,6 +202,11 @@ def storage_devices() -> list[dict]:
         dev = str(r.get("device_id") or "")[:512]
         if not dev:
             continue
+        ids = usb_ids(str(r.get("usb_parent") or ""))
+        try:
+            cm_error = int(r.get("cm_error") or 0)
+        except (TypeError, ValueError):
+            cm_error = 0
         out.append({
             "kind": str(r.get("kind") or "usb_disk"),
             "model": str(r.get("model") or "")[:128],
@@ -170,8 +215,20 @@ def storage_devices() -> list[dict]:
             "disk_number": int(r.get("disk_number") if r.get("disk_number") is not None else -1),
             "size_gb": r.get("size_gb") or 0,
             "drives": str(r.get("drives") or "")[:32],
+            "read_only": bool(r.get("read_only")),
+            "vid": ids["vid"], "pid": ids["pid"], "usb_serial": ids["serial"],
+            "cm_error": cm_error,
         })
     return sorted(out, key=lambda x: x["device_id"])
+
+
+def usb_ids(instance_id: str) -> dict:
+    """USB 부모 장치 ID에서 VID·PID·시리얼 추출 (usb_control 과 같은 규칙)"""
+    try:
+        import usb_control
+        return usb_control.parse_usb_instance(instance_id)
+    except Exception:  # noqa: BLE001
+        return {"vid": "", "pid": "", "serial": ""}
 
 
 # 이전 버전 호환용 이름
@@ -379,9 +436,10 @@ def _load_state() -> dict:
         data.setdefault("values", {})
         data.setdefault("disabled_ids", [])
         data.setdefault("readonly_ids", [])
+        data.setdefault("disabled_meta", {})
         return data
     except (OSError, ValueError):
-        return {"values": {}, "disabled_ids": [], "readonly_ids": []}
+        return {"values": {}, "disabled_ids": [], "readonly_ids": [], "disabled_meta": {}}
 
 
 def _save_state(state: dict) -> None:
@@ -432,9 +490,9 @@ def _write_value(sub: str, name: str, record: dict) -> None:
             pass
 
 
-def _apply_policy_values(mode: str, state: dict) -> None:
+def _apply_policy_values(mode: str, state: dict, has_allow: bool = False) -> None:
     """모드에 맞게 정책값을 설정하고, 모드에서 빠진 값은 처음 기록한 원래 값으로 되돌린다"""
-    wanted = set(POLICY_VALUES[mode])
+    wanted = set(policy_plan(mode, has_allow))
     for sub, name in ALL_MANAGED:
         key = f"{sub}|{name}"
         if (sub, name) in wanted:
@@ -500,77 +558,201 @@ def _label(dev: dict) -> str:
     return dev.get("model") or dev.get("device_id", "")[:40]
 
 
-def apply_storage_policy(mode: str, devices: list[dict] | None = None) -> dict:
-    """정책 적용. 반환: {ok, mode, message, blocked: [장치], readonly: [장치]}
+DISK_KINDS = ("usb_disk", "sd_card")
+DECISION_OF_MODE = {"allow": "allowed", "readonly": "readonly", "block": "blocked"}
+
+
+def _meta(d: dict) -> dict:
+    return {k: d.get(k, "") for k in ("kind", "model", "vid", "pid", "usb_serial")}
+
+
+def apply_storage_policy(mode: str, devices: list[dict] | None = None, decide=None, has_allow: bool = False) -> dict:
+    """정책 적용. 반환: {ok, mode, message, blocked: [장치], readonly: [장치], decisions: [...]}
 
     devices: 방금 연결된 장치만 처리할 때 전달 (없으면 현재 연결된 전체 장치를 조회)
+    decide:  장치별 판정 함수 dev → (allowed|readonly|blocked, 근거). 없으면 모드 그대로 (이전 동작)
+    has_allow: 승인 목록이 있으면 이동식 디스크 클래스 정책 대신 장치별로 처리
     """
     if mode not in MODES:
         mode = "allow"
     if not IS_WIN:
         return {"ok": False, "mode": mode, "message": "저장장치 정책은 Windows에서만 적용할 수 있습니다.",
-                "blocked": [], "readonly": []}
+                "blocked": [], "readonly": [], "decisions": []}
+    if decide is None:
+        def decide(_d):
+            return DECISION_OF_MODE[mode], "policy"
     state = _load_state()
-    failures, blocked, readonly = [], [], []
+    failures, blocked, readonly, decisions = [], [], [], []
     try:
-        _apply_policy_values(mode, state)
+        _apply_policy_values(mode, state, has_allow)
         present = storage_devices() if devices is None else devices
-        disks = [d for d in present if d.get("kind") in ("usb_disk", "sd_card")]
+        disks = [d for d in present if d.get("kind") in DISK_KINDS]
+        meta = state.setdefault("disabled_meta", {})
 
-        if mode == "block":
-            known = set(state["disabled_ids"])
-            for d in disks:
+        if devices is None:
+            # 재열거 (USB-5): 예전에 비활성화한 장치 중 이제 허용·읽기 전용인 장치는 다시 켠다
+            # (연결돼 있지 않으면 다음 정책 확인 때 다시 시도)
+            remaining = []
+            for dev_id in state["disabled_ids"]:
+                m = meta.get(dev_id) or {"kind": "usb_disk"}
+                verdict = decide(dict(m, device_id=dev_id))[0]
+                if verdict == "blocked":
+                    remaining.append(dev_id)
+                    continue
+                if _enable_device(dev_id) != CR_SUCCESS:
+                    remaining.append(dev_id)
+                else:
+                    meta.pop(dev_id, None)
+            state["disabled_ids"] = remaining
+
+        known = set(state["disabled_ids"])
+        ro_ids = set(state["readonly_ids"])
+        for d in disks:
+            verdict, why = decide(d)
+            decisions.append({"device_id": d["device_id"], "label": _label(d), "decision": verdict, "why": why,
+                              **_meta(d)})
+            if verdict == "blocked":
+                if d.get("cm_error") == 22 and d["device_id"] in known:
+                    blocked.append(_label(d))
+                    continue  # 이미 비활성화됨
                 cr = _disable_device(d["device_id"])
                 if cr == CR_SUCCESS:
                     known.add(d["device_id"])
+                    meta[d["device_id"]] = _meta(d)
                     blocked.append(_label(d))
                 else:
                     failures.append(f"{_label(d)}: 장치 비활성화 실패(CR={cr})")
-            state["disabled_ids"] = sorted(known)
-            # 휴대 기기(MTP)는 접근 거부 정책으로 차단 (충전은 그대로 가능)
-            blocked += [_label(d) for d in present if d.get("kind") == "portable"]
-        else:
-            # 차단 때 비활성화한 장치는 다시 사용 가능하게 (연결되어 있지 않으면 다음 정책 확인 때 다시 시도)
-            remaining = []
-            for dev_id in state["disabled_ids"]:
-                cr = _enable_device(dev_id)
-                if cr != CR_SUCCESS:
-                    remaining.append(dev_id)
-            state["disabled_ids"] = remaining
-
-        ro_ids = set(state["readonly_ids"])
-        if mode == "readonly":
-            for d in disks:
-                if _set_disk_readonly(d.get("disk_number", -1), True):
+                continue
+            if d["device_id"] in known:  # 차단했던 장치가 허용으로 바뀜
+                if _enable_device(d["device_id"]) == CR_SUCCESS:
+                    known.discard(d["device_id"])
+                    meta.pop(d["device_id"], None)
+            if verdict == "readonly":
+                if d.get("disk_number", -1) < 0:
+                    continue  # 방금 다시 켠 장치: 디스크 번호가 생기면 연결 알림으로 다시 처리
+                if d.get("read_only") and d["device_id"] in ro_ids:
+                    readonly.append(_label(d))
+                elif _set_disk_readonly(d.get("disk_number", -1), True):
                     ro_ids.add(d["device_id"])
                     readonly.append(_label(d))
                 else:
                     failures.append(f"{_label(d)}: 읽기 전용 설정 실패")
-            readonly += [_label(d) for d in present if d.get("kind") == "portable"]
-        else:
-            for d in disks:
-                if d["device_id"] in ro_ids and _set_disk_readonly(d.get("disk_number", -1), False):
-                    ro_ids.discard(d["device_id"])
+            elif d["device_id"] in ro_ids and _set_disk_readonly(d.get("disk_number", -1), False):
+                ro_ids.discard(d["device_id"])
+        for d in present:
+            if d.get("kind") == "portable":
+                if mode == "block":
+                    blocked.append(_label(d))
+                elif mode == "readonly":
+                    readonly.append(_label(d))
+                decisions.append({"device_id": d["device_id"], "label": _label(d),
+                                  "decision": DECISION_OF_MODE[mode], "why": "class", **_meta(d)})
+        state["disabled_ids"] = sorted(known)
         state["readonly_ids"] = sorted(ro_ids)
+        state["has_allow"] = bool(has_allow)
         _save_state(state)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "mode": mode, "message": f"저장장치 정책 적용 실패: {e}", "blocked": blocked,
-                "readonly": readonly}
+                "readonly": readonly, "decisions": decisions}
 
     label = MODE_LABEL[mode]
     if failures:
         msg = f"저장장치 '{label}' 정책은 저장했지만 일부 장치 처리 실패: " + "; ".join(failures[:3])
-        return {"ok": False, "mode": mode, "message": msg, "blocked": blocked, "readonly": readonly}
+        return {"ok": False, "mode": mode, "message": msg, "blocked": blocked, "readonly": readonly,
+                "decisions": decisions}
     detail = ""
     if blocked:
         detail = f" (차단: {', '.join(blocked[:3])})"
     elif readonly:
         detail = f" (읽기 전용: {', '.join(readonly[:3])})"
     return {"ok": True, "mode": mode, "message": f"저장장치 정책 '{label}' 적용 완료{detail}",
-            "blocked": blocked, "readonly": readonly}
+            "blocked": blocked, "readonly": readonly, "decisions": decisions}
 
 
 def apply_usb_storage_policy(blocked: bool) -> tuple[bool, str]:
     """이전 버전 호환: 차단/허용 두 가지만 사용하는 호출"""
     r = apply_storage_policy("block" if blocked else "allow")
     return r["ok"], r["message"]
+
+
+# ----------------------------------------------------------------------------
+# 변조·외부 차단 감지 (v3.0 P3 · U5)
+# ----------------------------------------------------------------------------
+def audit_policy_values(mode: str, has_allow: bool = False) -> list[dict]:
+    """정책 키 점검: 이 모드에서 1이어야 하는 값이 지워지거나 바뀌었으면 목록으로 돌려준다"""
+    if not IS_WIN and not _FAKE_REG:
+        return []
+    out = []
+    for sub, name in policy_plan(mode, has_allow):
+        try:
+            cur = _read_value(sub, name)
+        except OSError:
+            continue
+        if not (cur["exists"] and cur["value"] == 1):
+            out.append({"what": "policy", "key": _key_path(sub), "name": name,
+                        "found": cur["value"] if cur["exists"] else None})
+    return out
+
+
+def audit_devices(present: list[dict], decide) -> tuple[list[dict], list[dict]]:
+    """장치 점검. 반환: (변조, 외부 차단 의심)
+
+    변조: AuroEPP가 비활성화한 장치가 다시 켜져 있음 / 읽기 전용으로 만든 디스크가 쓰기 가능으로 바뀜
+    외부 차단 의심 (USB-6): AuroEPP 판정은 허용인데 장치가 오류 상태이거나, 우리가 걸지 않은 읽기 전용
+      (AuroEPP 는 다른 제품의 설정을 바꾸지 않고 보고만 한다)
+    """
+    state = _load_state()
+    disabled, ro_ids = set(state["disabled_ids"]), set(state["readonly_ids"])
+    tamper, external = [], []
+    for d in present:
+        if d.get("kind") not in DISK_KINDS:
+            continue
+        verdict = decide(d)[0]
+        dev_id = d["device_id"]
+        if verdict == "blocked" and dev_id in disabled and d.get("cm_error", 0) != 22:
+            tamper.append(dict(_meta(d), what="device_enabled", device_id=dev_id, label=_label(d)))
+        elif verdict == "readonly" and dev_id in ro_ids and not d.get("read_only") and d.get("disk_number", -1) >= 0:
+            tamper.append(dict(_meta(d), what="readonly_cleared", device_id=dev_id, label=_label(d)))
+        elif verdict == "allowed" and dev_id not in disabled:
+            if d.get("cm_error", 0) not in (0, None):
+                external.append(dict(_meta(d), what="device_error", code=d.get("cm_error"), device_id=dev_id,
+                                     label=_label(d)))
+            elif d.get("read_only") and dev_id not in ro_ids and d.get("kind") == "usb_disk":
+                external.append(dict(_meta(d), what="readonly_external", device_id=dev_id, label=_label(d)))
+    return tamper, external
+
+
+_FAKE_REG = False  # 시험에서 가짜 winreg 를 쓸 때 True
+
+
+def wait_policy_change(timeout: float, stop_event=None) -> bool:
+    """저장장치 정책 키(상위 키 포함) 변경 알림을 기다린다. 알림을 못 쓰면 timeout 동안 대기. 변경 시 True"""
+    if not IS_WIN:
+        if stop_event is not None:
+            stop_event.wait(timeout)
+        else:
+            time.sleep(timeout)
+        return False
+    try:
+        import win32api
+        import win32con
+        import win32event
+
+        winreg = _reg()
+        parent = POLICY_ROOT.rsplit("\\", 1)[0]  # ...\Windows (정책 키가 지워져도 감시가 유지되도록 상위 키)
+        key = win32api.RegOpenKeyEx(win32con.HKEY_LOCAL_MACHINE, parent, 0,
+                                    win32con.KEY_NOTIFY | winreg.KEY_WOW64_64KEY)
+        ev = win32event.CreateEvent(None, True, False, None)
+        try:
+            win32api.RegNotifyChangeKeyValue(key, True, win32con.REG_NOTIFY_CHANGE_LAST_SET |
+                                             win32con.REG_NOTIFY_CHANGE_NAME, ev, True)
+            r = win32event.WaitForSingleObject(ev, int(timeout * 1000))
+            return r == win32event.WAIT_OBJECT_0
+        finally:
+            win32api.RegCloseKey(key)
+    except Exception:  # noqa: BLE001
+        if stop_event is not None:
+            stop_event.wait(timeout)
+        else:
+            time.sleep(timeout)
+        return False

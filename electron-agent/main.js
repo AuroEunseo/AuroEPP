@@ -3,6 +3,7 @@ const { exec, execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const net = require('net');
 const https = require('https');
 const os = require('os');
 const crypto = require('crypto');
@@ -386,6 +387,7 @@ ipcMain.handle('get-state', async () => {
     serviceStatus,
     serverReachable,
     storageMode: status.storage_mode || '',
+    usb: status.usb || null, // v3.0 P3: 그룹/PC 정책 · 임시 허용 남은 시간 · 요청 처리 결과 (비밀값 없음)
     limited: !hasAgentAccess(),
     secure: { scheme: status.scheme || (pin.fp ? 'https' : ''), tls_fp: pin.fp || '', control_ok: status.control_ok,
       control_error: status.control_error || '', server_error: status.server_error || '' },
@@ -393,6 +395,37 @@ ipcMain.handle('get-state', async () => {
 });
 
 ipcMain.handle('get-tasks', () => readTasks().tasks);
+
+// ------------------------------------------------------------------
+// v3.0 P3: USB 사용 요청 · 오프라인 코드 — 표준 사용자도 쓸 수 있도록 서비스의 로컬 파이프로 전달
+// (PC 인증 정보는 서비스만 갖고, 요청한 Windows 계정은 서비스가 파이프에서 직접 확인한다)
+// ------------------------------------------------------------------
+const USB_PIPE = '\\\\.\\pipe\\AuroraEPP-User';
+function pipeCall(msg, timeout = 8000) {
+  return new Promise((resolve) => {
+    let done = false;
+    let buf = '';
+    const finish = (r) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch (e) {}
+      resolve(r);
+    };
+    const sock = net.connect(USB_PIPE, () => sock.write(JSON.stringify(msg)));
+    sock.setTimeout(timeout, () => finish({ ok: false, message: '에이전트 서비스 응답 시간 초과' }));
+    sock.on('data', (d) => {
+      buf += d.toString('utf8');
+      try {
+        finish(JSON.parse(buf));
+      } catch (e) { /* 메시지가 나뉘어 오면 이어서 받음 */ }
+    });
+    sock.on('error', () => finish({ ok: false, message: '에이전트 서비스에 연결할 수 없습니다 (서비스 1.6 이상 · 실행 중인지 확인).' }));
+    sock.on('end', () => finish({ ok: false, message: '에이전트 서비스가 응답 없이 연결을 닫았습니다.' }));
+  });
+}
+ipcMain.handle('usb-request', (_e, { mode, minutes, reason }) =>
+  pipeCall({ op: 'usb_request', mode: String(mode), minutes: parseInt(minutes, 10), reason: String(reason || '').slice(0, 200) }));
+ipcMain.handle('usb-code', (_e, { code }) => pipeCall({ op: 'offline_code', code: String(code || '').slice(0, 40) }));
 
 const NEED_ADMIN = { ok: false, needAdmin: true, message: '관리자 권한이 필요합니다. [관리자 권한으로 다시 열기]를 누르세요.' };
 
@@ -599,8 +632,33 @@ function buildTrayMenu(tasks) {
 }
 
 // 2초마다 작업 현황을 읽어 트레이 메뉴·툴팁을 갱신하고, 프로그램 설치가 끝나면 알림 풍선 표시
+// USB 요청 처리 결과(승인·거부)를 트레이 풍선으로 알림 (처음 읽은 상태는 기준값으로만 기록)
+let usbSeen = null;
+function refreshUsbRequests() {
+  if (!tray || tray.isDestroyed()) return;
+  const usb = (readStatusFile('agent_status.json', {}) || {}).usb;
+  const reqs = (usb && Array.isArray(usb.requests)) ? usb.requests : [];
+  const cur = new Map(reqs.map((r) => [r.rid, r.state]));
+  if (usbSeen === null) {
+    usbSeen = cur;
+    return;
+  }
+  for (const r of reqs) {
+    if (usbSeen.get(r.rid) === r.state) continue;
+    if (r.state === 'active') {
+      const until = r.until ? new Date(r.until * 1000).toLocaleString('ko-KR') : '';
+      tray.displayBalloon({ title: 'USB 사용 요청 승인',
+        content: `${r.mode === 'allow' ? '사용' : '읽기 전용'} 허용${until ? ` (${until}까지)` : ''}. 저장장치를 다시 연결하세요.` });
+    } else if (r.state === 'rejected') {
+      tray.displayBalloon({ title: 'USB 사용 요청 거부', content: (r.note || '관리자가 요청을 거부했습니다.').slice(0, 200), iconType: 'warning' });
+    }
+  }
+  usbSeen = cur;
+}
+
 function refreshTasks() {
   if (!tray || tray.isDestroyed()) return;
+  refreshUsbRequests();
   const { updated, tasks } = readTasks();
   if (updated === lastTasksStamp) return;
   lastTasksStamp = updated;

@@ -89,6 +89,10 @@ class CheckinRequest(BaseModel):
     caps: List[Text(32)] = Field(default_factory=list, max_length=20)
     # v3.0 P2: 레지스트리 정책 준수 현황 (바뀐 경우에만)
     reg_compliance: Optional[Dict[str, Any]] = None
+    # v3.0 P3 USB: 임직원 사용 요청 · 오프라인 코드 사용 기록 · 장치 판정 요약
+    usb_requests: List[Dict[str, Any]] = Field(default_factory=list, max_length=20)
+    usb_offline: List[Dict[str, Any]] = Field(default_factory=list, max_length=50)
+    usb_state: Optional[Dict[str, Any]] = None
 
 
 class LoginRequest(BaseModel):

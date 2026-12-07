@@ -56,6 +56,11 @@ pyinstaller --noconfirm --onedir --clean `
     --hidden-import "wu_jobs" `
     --hidden-import "reg_engine" `
     --hidden-import "reg_rules" `
+    --hidden-import "usb_control" `
+    --hidden-import "usb_code" `
+    --hidden-import "user_pipe" `
+    --hidden-import "win32pipe" `
+    --hidden-import "win32file" `
     --hidden-import "win32com.client" `
     --hidden-import "pythoncom" `
     --hidden-import "win32ts" `

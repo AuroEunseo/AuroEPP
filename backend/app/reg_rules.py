@@ -77,7 +77,6 @@ CONFIRM = (
     "SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS DEFENDER",
     "SOFTWARE\\POLICIES\\MICROSOFT\\MICROSOFT ANTIMALWARE",
     "SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWSFIREWALL",
-    "SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\REMOVABLESTORAGEDEVICES",
     "SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\DEVICEINSTALL",
     "SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\EVENTLOG",
     "SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\SYSTEM",
@@ -87,6 +86,9 @@ CONFIRM = (
     _WIN + "\\POLICIES\\SYSTEM",
     "SYSTEM\\CURRENTCONTROLSET\\CONTROL",
 )
+
+# USB 저장장치 기능(v3.0 P3)이 직접 관리하는 키 — 레지스트리 정책으로 넣으면 서로 덮어쓰므로 금지
+USB_OWNED = ("SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\REMOVABLESTORAGEDEVICES",)
 
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 _HEX = re.compile(r"^(?:[0-9A-Fa-f]{2})*$")
@@ -135,6 +137,10 @@ def classify(hive: str, path: str) -> tuple[str, str]:
     p = orig.upper()
     if not any(_under(p, r) for r in ALLOWED_ROOTS[hive]):
         return "deny", f"허용된 위치({ROOT_LABELS[hive]}) 밖의 경로입니다."
+    if hive == "HKLM":
+        for u in USB_OWNED:
+            if _under(p, u):
+                return "deny", f"USB 저장장치 정책 화면에서 관리하는 경로입니다 ({hive}\\{orig[:len(u)]})."
     for d in DENIED[hive]:
         if _under(p, d):
             return "deny", f"보호 경로라 변경·조회할 수 없습니다 ({hive}\\{orig[:len(d)]})."
@@ -202,6 +208,16 @@ def validate_item(item: dict) -> dict:
 
 def item_key(item: dict) -> str:
     return f"{str(item.get('hive') or 'HKLM').upper()}\\{item.get('path')}\\{item.get('name')}".upper()
+
+
+def usb_owned(item: dict) -> bool:
+    """USB 저장장치 기능이 관리하는 키의 항목인지 (예전에 저장된 정책에서 걸러 낼 때 사용)"""
+    hive = str(item.get("hive") or "HKLM").upper()
+    try:
+        p = normalize_path(item.get("path") or "").upper()
+    except RuleError:
+        return False
+    return hive == "HKLM" and any(_under(p, u) for u in USB_OWNED)
 
 
 def legacy_ok(item: dict) -> bool:

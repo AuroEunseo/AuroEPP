@@ -18,7 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, control_seq, packages, reg, reg_rules, wu
+from . import accounts, control_seq, packages, reg, reg_rules, usb, wu
 from .guards import RequestGuardMiddleware
 from .catalog_sync import sync_catalog_database
 from .database import BASE_DIR, SessionLocal, get_db, secure_data_dir
@@ -37,6 +37,9 @@ from .models import (
     UpdateCatalog,
     UpdateObservation,
     UpdateRule,
+    UsbAllow,
+    UsbGrant,
+    UsbRingPolicy,
 )
 from .schemas import (
     AccountCreateRequest,
@@ -144,15 +147,13 @@ def command_key(c: AgentCommand) -> str:
 
 
 def effective_usb_mode(a: Agent) -> str:
-    """저장장치 정책 (이전 버전에서 차단만 설정한 PC는 '차단'으로 간주)"""
-    if a.usb_mode in USB_MODES:
-        return a.usb_mode
-    return "block" if a.usb_storage_blocked else "allow"
+    """지금 적용되는 저장장치 정책 = 기본(그룹 정책·PC 예외) + 진행 중 임시 허용 (v3.0 P3, usb.py)"""
+    return usb.effective_mode(a)
 
 
 def set_usb_mode(a: Agent, mode: str) -> None:
-    a.usb_mode = mode
-    a.usb_storage_blocked = mode == "block"  # 이전 버전 에이전트 호환
+    """기본 정책 값만 바꾼다 (그룹 정책·PC 예외 판단은 usb.py)"""
+    usb._set_base(a, mode)
 
 
 def notify_console_once(db: Session, level: str, category: str, title: str, message: str = "",
@@ -276,6 +277,9 @@ def init_default_data():
                         db, "server",
                         f"{pol.ring} 정책의 고정 버전 {changed_from} → {DEFAULT_TARGET_RELEASE} 자동 변경 (지원 종료 버전)",
                     )
+        db.flush()
+        # v3.0 P3: PC별 저장장치 정책 → 그룹 정책 + PC 예외 (처음 한 번, 적용 결과는 그대로)
+        usb.migrate(db)
         db.commit()
     finally:
         db.close()
@@ -308,6 +312,7 @@ def cleanup_old_records():
         packages.cleanup(db)
         wu.cleanup(db, now)
         reg.cleanup(db, now)
+        usb.cleanup(db, now)
         db.commit()
     accounts.purge_expired_sessions()
     # 보관 기간이 지난 DB 백업도 함께 정리 (서버를 오래 재시작하지 않아도 기간을 넘기지 않도록)
@@ -369,17 +374,11 @@ def _presence_worker():
                     )
                     log_event(db, a.hostname, f"재부팅 후 {mins}분 동안 재연결 없음")
                     a.reconnect_watch_until = None  # 알림은 1회만, since 는 유지해 늦은 재연결도 감지
-                # 저장장치 임시 허용 기간이 끝난 PC는 이전 정책으로 복귀
-                expired_temp = db.query(Agent).filter(Agent.usb_temp_until.isnot(None),
-                                                      Agent.usb_temp_until < now).all()
-                for a in expired_temp:
-                    prev = a.usb_temp_prev if a.usb_temp_prev in USB_MODES else "block"
-                    set_usb_mode(a, prev)
-                    a.usb_temp_until, a.usb_temp_prev = None, ""
-                    log_event(db, "console", f"저장장치 임시 허용 종료 → '{USB_MODE_LABEL[prev]}' 복귀: {a.hostname}")
+                # 저장장치 임시 허용 기간 종료 · 오래된 요청 자동 종료 (PC도 만료 시각을 보관해 스스로 복귀)
+                expired_mids = usb.expire(db, now)
                 db.commit()
-                for a in expired_temp:
-                    notify_agent_realtime(a.machine_id, "policy")
+                for mid in expired_mids:
+                    notify_agent_realtime(mid, "policy")
         except Exception:
             pass
 
@@ -568,6 +567,7 @@ app.add_middleware(RequestGuardMiddleware)
 app.include_router(packages.router)
 app.include_router(wu.router)
 app.include_router(reg.router)
+app.include_router(usb.router)
 
 
 # ==========================================
@@ -836,6 +836,9 @@ RESULT_TITLE = {
 
 
 ENDPOINT_CATEGORIES = {"network", "removable_storage", "file_transfer"}
+TAMPER_LABEL = {"policy": "저장장치 정책 키 값 삭제·변경", "device_enabled": "차단한 USB 장치를 다시 사용으로 변경",
+                "readonly_cleared": "읽기 전용 디스크의 쓰기 금지 해제", "device_error": "장치 오류 상태",
+                "readonly_external": "AuroEPP 가 걸지 않은 읽기 전용"}
 
 
 def _store_endpoint_events(db: Session, agent: Agent, items: list, now: float) -> None:
@@ -846,6 +849,7 @@ def _store_endpoint_events(db: Session, agent: Agent, items: list, now: float) -
         seen = {r[0] for r in db.query(EndpointLog.event_uid).filter(
             EndpointLog.machine_id == agent.machine_id, EndpointLog.event_uid.in_(uids)).all()}
     blocked = []
+    tampered = []
     writes = 0
     for item in items:
         if not isinstance(item, dict):
@@ -870,6 +874,8 @@ def _store_endpoint_events(db: Session, agent: Agent, items: list, now: float) -
         ))
         if category == "removable_storage" and event == "blocked":
             blocked.append(str(details.get("model") or "저장장치"))
+        if category == "removable_storage" and event in ("tamper", "external"):
+            tampered.append((event, details))
         if category == "file_transfer" and event == "write":
             writes += int(details.get("count") or 1)
     if blocked:
@@ -879,6 +885,19 @@ def _store_endpoint_events(db: Session, agent: Agent, items: list, now: float) -
         )
     if writes:
         log_event(db, agent.hostname, f"이동식 저장장치 파일 쓰기 {writes}건 기록 (장치 보안 › 파일 반출 기록)")
+    # v3.0 P3 (U5): 정책 변조는 즉시 되돌린 뒤 보고, 외부 제품 차단 의심은 확인 요청
+    for event, d in tampered[:5]:
+        what = TAMPER_LABEL.get(str(d.get("what")), str(d.get("what") or ""))
+        target = d.get("label") or d.get("name") or d.get("key") or ""
+        if event == "tamper":
+            notify_console_once(db, "error", "security", f"저장장치 정책 변조 감지: {agent.hostname}",
+                                f"{what}{f' ({target})' if target else ''} — 에이전트가 즉시 회사 정책으로 되돌렸습니다. "
+                                "PC 관리자 권한 사용 여부를 확인하세요.", agent.machine_id, within_sec=600)
+        else:
+            notify_console_once(db, "warn", "security", f"외부 제품 차단 의심: {agent.hostname}",
+                                f"AuroEPP 판정은 허용인데 장치를 쓸 수 없습니다: {what}{f' ({target})' if target else ''}. "
+                                "Kaspersky 장치 제어 정책이 바뀌었는지 협력업체에 확인하세요 (AuroEPP 는 다른 제품 설정을 "
+                                "바꾸지 않습니다).", agent.machine_id, within_sec=3600)
 
 
 @app.post("/api/agents/checkin", dependencies=[Depends(require_ready)])
@@ -926,6 +945,7 @@ def agent_checkin(
         agent.board_serial = "미기록"  # 제조사가 메인보드 시리얼을 기록하지 않은 PC
 
     _store_endpoint_events(db, agent, req.endpoint_events[:300], now)
+    usb.ingest(db, agent, req, now)  # v3.0 P3: USB 사용 요청 · 오프라인 코드 사용 · 장치 판정 요약
 
     for r in req.results:
         rtype = str(r.get("type"))
@@ -1080,7 +1100,8 @@ def agent_checkin(
     urules_out = wu.rules_for(db, agent.ring)
     rules_hash = policy_hash(rules_out) if not urules_out else policy_hash([rules_out, urules_out])
 
-    usb_mode = effective_usb_mode(agent)
+    usb_out = usb.control_for(db, agent, now)  # 그룹 정책·PC 예외·임시 허용·승인 목록 (1.5 이하는 이전 형식만)
+    usb_mode = usb_out["mode"]
     policy_out = {"items": pol_items, "hash": policy_hash(pol_items)}
     # 정책·규칙·저장장치·명령 전체를 서버 서명 키로 서명 (에이전트 1.2.0 이상은 서명이 맞을 때만 적용).
     # 대상 PC(mid)와 발행 시각(iat)을 함께 서명해 다른 PC로 옮기거나 예전 응답을 다시 보내는 것을 막는다.
@@ -1090,8 +1111,7 @@ def agent_checkin(
         "v": 1, "mid": agent.machine_id, "iat": now, "seq": control_seq.next_seq(),
         "policy": policy_out, "rules": rules_out, "rules_hash": rules_hash,
         "urules": urules_out, "mwin": wu.window_for(db, agent.ring),
-        "usb": {"mode": usb_mode, "temp_until": agent.usb_temp_until,
-                "temp_prev": (agent.usb_temp_prev or "block") if agent.usb_temp_until else ""},
+        "usb": usb_out,
         "commands": commands_out,
         "security_log_mb": SERVER_CONFIG.get("security_log_mb", 128),
     }
@@ -1440,7 +1460,8 @@ def _serialize_agent(a: Agent, pol_dict: dict, now: float) -> dict:
         "usb_mode": effective_usb_mode(a),
         "usb_mode_applied": a.usb_mode_applied,
         "usb_apply_msg": a.usb_apply_msg or "",
-        "usb_temp_until": a.usb_temp_until,
+        "usb_temp_until": a.usb_grant_until if a.usb_grant_until and a.usb_grant_until > now else None,
+        **usb.agent_summary(a, now),
         "board_serial": a.board_serial or "",
     }
 
@@ -1729,8 +1750,9 @@ def decide_pending_agent(machine_id: str, req: DecisionRequest, db: Session = De
             )
         agent.status = "active"
         agent.ring = req.ring
-        if not agent.usb_mode:  # 새로 승인한 PC는 설정의 '신규 PC 기본 저장장치 정책'을 적용
-            set_usb_mode(agent, SERVER_CONFIG.get("default_usb_mode", "allow"))
+        if not agent.usb_mode:  # 새로 승인한 PC는 그룹의 저장장치 정책을 따른다 (v3.0 P3)
+            agent.usb_exception = False
+        usb.sync_base(db, agent)
         db.add(AgentCommand(machine_id=agent.machine_id, cmd_type="scan", payload_json="{}", created_at=time.time()))
         log_event(db, "console", f"에이전트 승인 완료: {agent.hostname} ({req.ring}, 저장장치 {USB_MODE_LABEL[effective_usb_mode(agent)]}) (by {actor['username']})")
     else:
@@ -1833,6 +1855,7 @@ def change_agent_ring(machine_id: str, req: RingChangeRequest, db: Session = Dep
     if not agent:
         raise HTTPException(status_code=404, detail="대상 PC를 찾을 수 없습니다.")
     agent.ring = req.ring
+    usb.sync_base(db, agent)  # 그룹 정책을 따르는 PC는 새 그룹의 저장장치 정책으로
     log_event(db, "console", f"{agent.hostname} 링 변경 → {req.ring} (by {actor['username']})")
     db.commit()
     notify_agent_realtime(machine_id, "policy")
@@ -1874,6 +1897,9 @@ def create_ring(payload: dict, db: Session = Depends(get_db)):
     items_json = base_pol.items_json if base_pol else "[]"
 
     db.add(Policy(ring=ring_name, items_json=items_json))
+    base_usb = db.get(UsbRingPolicy, base_ring)
+    if base_usb:  # 저장장치 그룹 정책도 복사 원본 그룹과 같게 시작
+        db.add(UsbRingPolicy(ring=ring_name, mode=base_usb.mode, updated_by="system", updated_at=time.time()))
     log_event(db, "console", f"새 배포 링 생성: {ring_name}")
     db.commit()
     return {"ok": True}
@@ -1888,6 +1914,8 @@ def delete_ring(ring_name: str, db: Session = Depends(get_db)):
     db.query(KbRule).filter(KbRule.ring == ring_name).delete()
     db.query(UpdateRule).filter(UpdateRule.ring == ring_name).delete()
     db.query(MaintWindow).filter(MaintWindow.ring == ring_name).delete()
+    db.query(UsbRingPolicy).filter(UsbRingPolicy.ring == ring_name).delete()
+    db.query(UsbAllow).filter(UsbAllow.scope == "ring", UsbAllow.target == ring_name).delete()
     db.query(Policy).filter(Policy.ring == ring_name).delete()
 
     log_event(db, "console", f"배포 링 삭제 완료: {ring_name} (소속 PC → ring1 이동)")
@@ -1914,6 +1942,7 @@ def rename_ring(old_ring: str, payload: dict, db: Session = Depends(get_db)):
     db.query(KbRule).filter(KbRule.ring == old_ring).update({"ring": new_ring})
     db.query(UpdateRule).filter(UpdateRule.ring == old_ring).update({"ring": new_ring})
     db.query(MaintWindow).filter(MaintWindow.ring == old_ring).update({"ring": new_ring})
+    usb.on_ring_renamed(db, old_ring, new_ring)
     log_event(db, "console", f"배포 그룹 이름 변경: {old_ring} → {new_ring}")
     db.commit()
     return {"ok": True}
@@ -1989,32 +2018,22 @@ def dispatch_commands(req: CommandRequest, db: Session = Depends(get_db), actor:
 @app.put("/api/agents/{machine_id}/usb-storage", dependencies=ADMIN_DEPS)
 def set_usb_storage_policy(machine_id: str, req: UsbStoragePolicyRequest, db: Session = Depends(get_db),
                            actor: dict = Depends(verify_admin)):
-    """선택한 PC의 저장장치 정책 변경: 허용 / 읽기 전용 / 차단 (허용은 기간 지정 시 임시 허용)"""
+    """선택한 PC의 저장장치 정책: 모드만 주면 'PC 예외', 기간을 주면 '임시 허용' (v3.0 P3: usb.py)"""
     agent = _get_agent_or_404(db, machine_id)
     mode = req.mode or ("block" if req.blocked else "allow" if req.blocked is not None else "")
     if mode not in USB_MODES:
         raise HTTPException(status_code=400, detail="정책은 allow / readonly / block 중 하나여야 합니다.")
-    if mode != "block":
-        _need_admin(actor, "저장장치 허용·읽기 전용·임시 허용")
-    before = effective_usb_mode(agent)
     minutes = int(req.minutes or 0)
-    if minutes and mode != "allow":
-        raise HTTPException(status_code=400, detail="기간 지정은 '임시 허용'에만 사용할 수 있습니다.")
-    if minutes and not 5 <= minutes <= 7 * 24 * 60:
-        raise HTTPException(status_code=400, detail="임시 허용 기간은 5분 ~ 7일 사이로 지정하세요.")
     if minutes:
-        # 이미 임시 허용 중이면 원래 정책을 유지한 채 기간만 바꾼다
-        agent.usb_temp_prev = agent.usb_temp_prev if agent.usb_temp_until else before
-        agent.usb_temp_until = time.time() + minutes * 60
+        if mode == "block":
+            raise HTTPException(status_code=400, detail="기간 지정은 '임시 허용'에만 사용할 수 있습니다.")
+        usb.create_grant(db, agent, mode, minutes, "", actor, time.time())
     else:
-        agent.usb_temp_until, agent.usb_temp_prev = None, ""
-    set_usb_mode(agent, mode)
-    agent.usb_mode_applied = None if mode != agent.usb_mode_applied else agent.usb_mode_applied
-    label = USB_MODE_LABEL[mode] + (f" ({minutes}분 임시)" if minutes else "")
-    log_event(db, "console", f"저장장치 정책 '{label}' 설정 → {agent.hostname} (by {actor['username']})")
+        usb.set_pc_mode(db, agent, mode, actor)
     db.commit()
     notify_agent_realtime(machine_id, "policy")
-    return {"ok": True, "mode": mode, "blocked": mode == "block", "temp_until": agent.usb_temp_until}
+    return {"ok": True, "mode": effective_usb_mode(agent), "blocked": effective_usb_mode(agent) == "block",
+            "temp_until": agent.usb_grant_until}
 
 
 @app.get("/api/security/status", dependencies=ADMIN_DEPS)
@@ -2188,8 +2207,10 @@ def device_security_summary(db: Session = Depends(get_db)):
             "file_writes": count("file_transfer", "write", since),
             "file_deletes": count("file_transfer", "delete", since),
         }
-    temp = sum(1 for a in agents if a.usb_temp_until)
-    return {"modes": modes, "pending": pending, "temporary": temp, **out}
+    temp = sum(1 for a in agents if a.usb_grant_until and a.usb_grant_until > now)
+    requested = db.query(UsbGrant).filter(UsbGrant.state == "requested").count()
+    return {"modes": modes, "pending": pending, "temporary": temp, "requested": requested,
+            "exceptions": sum(1 for a in agents if a.usb_exception), **out}
 
 
 @app.get("/api/update-history", dependencies=ADMIN_DEPS)

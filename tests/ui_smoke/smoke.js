@@ -11,11 +11,12 @@ const norm = (t) =>
     .replace(/\d{4}[.-] ?\d{1,2}[.-] ?\d{1,2}\.? ?(오전|오후)? ?\d{1,2}:\d{2}(:\d{2})?/g, '<TS>')
     .replace(/(오전|오후) \d{1,2}:\d{2}:\d{2}/g, '<TS>')
     .replace(/\d+초 전/g, '<N>초 전')
-    .replace(/:\d{4,5}\b/g, ':<PORT>')
+    .replace(/(?<![0-9A-Fa-f]{4}):\d{4,5}\b/g, ':<PORT>') // 포트 (USB VID:PID 는 제외)
     .replace(/포트 \d+/g, '포트 <PORT>')
     .replace(/서명 키 [A-Za-z0-9+/=]+…/g, '서명 키 <KEY>…')
     .replace(/\b[0-9a-f]{4}( [0-9a-f]{4}){7,}\b/g, '<FP>') // 서명 키·인증서 지문 (실행마다 새 키)
     .replace(/\/(SIGNFP|TLSFP)=[0-9a-f]{64}/g, '/$1=<FP>') // 에이전트 설치 명령의 지문
+    .replace(/\d+일 \d+시간 남음|\d+시간 \d+분 남음|\d+분 남음/g, '<REMAIN>') // USB 임시 허용 남은 시간
     .replace(/[ \t]+/g, ' ')
     .trim();
 
@@ -97,6 +98,20 @@ const norm = (t) =>
   }
   await p.click('.chip:has-text("정책 편집")');
   await p.waitForTimeout(300);
+
+  // v3.0 P3: 저장장치 정책의 승인 USB 목록 · 임시 허용·요청 탭, 파일 반출 기록의 저장장치 연결·차단 탭
+  await p.click(sub('저장장치 정책'));
+  await p.waitForTimeout(600);
+  for (const [label, key] of [['승인 USB 목록', 'usb_allowlist'], ['임시 허용 · 요청', 'usb_grants']]) {
+    await p.click(`.chip:has-text("${label}")`);
+    await p.waitForTimeout(900);
+    await shot(key);
+  }
+  await p.click(sub('파일 반출 기록'));
+  await p.waitForTimeout(500);
+  await p.click('.chip:has-text("저장장치 연결·차단")');
+  await p.waitForTimeout(900);
+  await shot('device_logs_usb');
 
   await p.click(sub('Windows 업데이트 규칙'));
   await p.waitForTimeout(400);

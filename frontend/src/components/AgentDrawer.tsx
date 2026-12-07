@@ -3,6 +3,7 @@ import { X, Download, EyeOff, Eye, ShieldOff, RefreshCw, Trash2, History, Undo2,
 import { Agent, AgentDetail, QueuedCommand, RegistryChange, UpdateItem, WuJob } from '../types';
 import { WuJobBadge, WU_CANCELLABLE } from './updates/WuJobBadge';
 import { RegPcSection } from './registry/RegPcSection';
+import { UsbPcSection } from './usb/UsbPcSection';
 import { useConsole } from '../context/ConsoleContext';
 import { apiFetch, errorMessage } from '../api';
 import { DeploymentBadge } from './programs/DeploymentBadge';
@@ -541,6 +542,9 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
             </div>
           </div>
         )}
+
+        {/* v3.0 P3: USB 저장매체 — 적용 근거 · 연결된 장치 판정 · 임시 허용 */}
+        {detail && <UsbPcSection machineId={agent.machine_id} refreshKey={detail} />}
 
         {/* v3.0 P2: 레지스트리 정책 준수 현황 + PC 전용 정책 */}
         {detail && (

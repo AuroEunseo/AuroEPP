@@ -31,18 +31,26 @@ export const CATEGORY_LABEL: Record<string, string> = {
 
 const EVENT_LABEL: Record<string, Record<string, string>> = {
   file_transfer: { write: '파일 쓰기', delete: '파일 삭제' },
-  removable_storage: { connected: '연결', disconnected: '분리', blocked: '차단됨', readonly: '읽기 전용 적용' },
+  removable_storage: { connected: '연결', disconnected: '분리', blocked: '차단됨', readonly: '읽기 전용 적용',
+    allowlisted: '승인 USB 허용', tamper: '변조 감지·복구', external: '외부 차단 의심' },
   network: { connected: '연결', disconnected: '연결 끊김', ip_changed: 'IP 변경' },
 };
 
 export const eventLabel = (category: string, event: string) => EVENT_LABEL[category]?.[event] || event;
 
 export const eventTone = (category: string, event: string): string => {
-  if (event === 'blocked') return 'badge-danger';
+  if (event === 'blocked' || event === 'tamper') return 'badge-danger';
+  if (event === 'external') return 'badge-warn';
+  if (event === 'allowlisted') return 'badge-ok';
   if (category === 'file_transfer') return event === 'write' ? 'badge-warn' : '';
   if (event === 'readonly') return 'badge-warn';
   if (event === 'connected') return 'badge-ok';
   return '';
+};
+
+const TAMPER_LABEL: Record<string, string> = {
+  policy: '정책 키 값 삭제·변경', device_enabled: '차단한 장치를 다시 켬', readonly_cleared: '쓰기 금지 해제',
+  device_error: '장치 오류 상태', readonly_external: 'AuroEPP 가 걸지 않은 읽기 전용',
 };
 
 const KIND_LABEL: Record<string, string> = { usb_disk: 'USB 디스크', sd_card: 'SD 카드', portable: '휴대 기기' };
@@ -57,8 +65,14 @@ export function describeEndpoint(row: { category: string; details: Record<string
     return parts.filter(Boolean).join(' · ');
   }
   if (row.category === 'removable_storage') {
-    const parts = [d.model || '이름 없는 장치', KIND_LABEL[d.kind] || '', d.size_gb ? `${d.size_gb}GB` : '', d.drives || ''];
-    if (d.serial) parts.push(`S/N ${d.serial}`);
+    if (d.what && !d.model) {
+      // v3.0 P3 변조·외부 차단 의심 (정책 키 등 장치가 아닌 항목)
+      return [TAMPER_LABEL[d.what] || d.what, d.name ? `${d.key || ''}\\${d.name}` : '', d.label].filter(Boolean).join(' · ');
+    }
+    const parts = [d.model || d.label || '이름 없는 장치', KIND_LABEL[d.kind] || '', d.size_gb ? `${d.size_gb}GB` : '', d.drives || ''];
+    if (d.vid) parts.push(`${d.vid}:${d.pid}${d.usb_serial ? ` S/N ${d.usb_serial}` : ''}`);
+    else if (d.serial) parts.push(`S/N ${d.serial}`);
+    if (d.what) parts.push(TAMPER_LABEL[d.what] || d.what);
     if (d.result && d.result !== 'ok') parts.push(`처리 실패: ${d.result}`);
     return parts.filter(Boolean).join(' · ');
   }

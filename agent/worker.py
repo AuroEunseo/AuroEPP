@@ -26,6 +26,8 @@ import dlp_audit
 import wua_com
 import wu_jobs
 import reg_engine
+import usb_control
+import user_pipe
 from wua_engine import (
     NOWIN,
     is_reboot_pending,
@@ -33,7 +35,7 @@ from wua_engine import (
     enforce_updates,
 )
 
-AGENT_VER = "1.5.0"  # electron-agent/package.json 의 version 과 맞춰 관리
+AGENT_VER = "1.6.0"  # electron-agent/package.json 의 version 과 맞춰 관리
 CHECKIN_INTERVAL = 20
 # Windows Update 검색은 무거운 작업(CPU·네트워크)이라 주기적으로 하지 않는다.
 # 검색 시점: ① 콘솔이 요청할 때(콘솔 첫 접속 시 자동 1회, [업데이트 다시 검색] 버튼, PC별 [즉시 스캔])
@@ -56,6 +58,13 @@ WU_JOBS_FILE = os.path.join(DATA_DIR, "wu_jobs.json")  # Windows 업데이트 �
 WU_PROGRESS_PUSH_SEC = 5      # 설치 진행률을 서버에 알리는 최소 간격
 REG_STATE_FILE = os.path.join(DATA_DIR, "reg_policy_state.json")  # 레지스트리 기준 정책·롤백 일시 해제 (v3.0 P2)
 REG_GUARD_INTERVAL = 60       # 레지스트리 정책 차이 점검 주기 (수동 변경 후 1분 이내 재적용)
+USB_STATE_FILE = os.path.join(DATA_DIR, "usb_state.json")  # USB 그룹/PC 정책·임시 허용·승인 목록 (v3.0 P3)
+USB_REQ_FILE = os.path.join(DATA_DIR, "usb_requests.json")  # 서버로 보내지 못한 USB 사용 요청
+USB_REG_WAIT = 20             # 저장장치 정책 키 변경 알림 대기 (알림이 오면 즉시 점검)
+USB_DEVICE_AUDIT = 60         # 연결된 USB 디스크 변조·외부 차단 점검 주기
+USB_REQUEST_MINUTES = (60, 240, 480, 1440, 4320)  # 임직원이 고를 수 있는 사용 기간
+USB_PENDING_MAX = 3           # 처리 대기 요청 최대 개수 (PC당)
+USB_ALERT_REPEAT = 600        # 같은 변조 보고 최소 간격
 
 # 트레이 '진행 중인 작업'에 보여줄 Windows 업데이트 작업 이름 (이력 조회는 표시하지 않음)
 WU_TASK_TITLE = {
@@ -128,6 +137,12 @@ class AgentWorker:
         self.mwin: dict = pkg_engine.load_control_state().get("mwin") or {}  # 유지보수 시간대 (서명 확인된 값)
         self.reboot_scheduled: set[int] = set()
         self.reg = reg_engine.RegEngine(REG_STATE_FILE)  # 범용 레지스트리 정책 엔진 (v3.0 P2)
+        self.usb = usb_control.UsbControl(USB_STATE_FILE)  # USB 판정기 (v3.0 P3)
+        self.storage_sig: str | None = None  # 마지막으로 적용한 판정 기준 (승인 목록·임시 허용 포함)
+        self.usb_decisions: list[dict] = []
+        self.usb_state_sent = ""
+        self.usb_alerted: dict[str, float] = {}
+        self.pending_usb_requests: list[dict] = self._load_usb_requests()
         self.pending_report: dict | None = None
         self.cmd_results: list[dict] = []
         # SSE 푸시 수신 시 체크인 대기를 즉시 깨우기 위한 이벤트
@@ -502,7 +517,9 @@ class AgentWorker:
         mode = self.storage_mode
         arrived = [e["details"] for e in events
                    if e.get("category") == "removable_storage" and e.get("event") == "connected"]
-        if arrived and mode in ("block", "readonly"):
+        if arrived and self.usb.active and mode:
+            self._usb_on_arrival(arrived, mode, events)
+        elif arrived and mode in ("block", "readonly"):
             r = endpoint_telemetry.apply_storage_policy(mode, devices=arrived)
             verb = "blocked" if mode == "block" else "readonly"
             now = time.time()
@@ -520,6 +537,38 @@ class AgentWorker:
                                              "out": r["message"][:250]})
         self._push_endpoint_events(events)
         self.sync_once()
+
+    def _usb_on_arrival(self, arrived: list[dict], mode: str, events: list[dict]):
+        """새로 연결된 장치를 장치별로 판정해 처리 (승인 목록 장치는 차단 정책이어도 허용·읽기 전용)"""
+        now = time.time()
+        decide = self._usb_kw()["decide"]
+        verdicts = [(d, *decide(d)) for d in arrived]
+        restrict = [d for d, v, _ in verdicts if v != "allowed"]
+        r = {"ok": True, "message": ""}
+        if restrict:
+            r = endpoint_telemetry.apply_storage_policy(mode, devices=restrict, **self._usb_kw())
+        for d, v, why in verdicts:
+            if v == "allowed" and not why.startswith("allowlist"):
+                continue
+            ev = {"blocked": "blocked", "readonly": "readonly"}.get(v, "allowlisted")
+            if v != "allowed" and why.startswith("allowlist"):
+                ev = "allowlisted"
+            events.append({"uid": uuid.uuid4().hex, "category": "removable_storage", "event": ev,
+                           "details": dict(d, result=("ok" if r["ok"] else r["message"][:200]), why=why, decision=v),
+                           "ts": now})
+        blocked = [d for d, v, _ in verdicts if v == "blocked"]
+        ro = [d for d, v, _ in verdicts if v == "readonly"]
+        for group, ok, title, msg in ((blocked, False, "차단", "회사 보안 정책에 따라 사용할 수 없습니다. 꼭 필요하면 "
+                                       "에이전트 앱에서 [USB 사용 요청]을 보내세요."),
+                                      (ro, True, "읽기 전용", "회사 보안 정책에 따라 파일을 읽기만 할 수 있습니다 (복사·저장 불가).")):
+            if group:
+                names = ", ".join((d.get("model") or "저장장치") for d in group)[:120]
+                tid = self.tasks.start("security", f"저장장치 {title}: {names}")
+                self.tasks.finish(tid, ok, msg)
+        if not r["ok"]:
+            with self.lock:
+                self.cmd_results.append({"type": "usb_storage_policy", "ok": False, "mode": mode,
+                                         "out": r["message"][:250]})
 
     def _load_endpoint_queue(self) -> list[dict]:
         try:
@@ -575,24 +624,197 @@ class AgentWorker:
             if batch["events"] or batch.get("warnings"):
                 self.sync_once()
 
-    def _apply_storage_mode(self, mode: str):
+    def _usb_sig(self, mode: str) -> str:
+        return f"{mode}|{self.usb.signature()}" if self.usb.active else mode
+
+    def _usb_kw(self) -> dict:
+        """v2 USB 묶음을 받은 PC: 장치별 판정(승인 목록·임시 허용)과 승인 목록 여부를 함께 넘긴다"""
+        if not self.usb.active:
+            return {}
+        off = float(pkg_engine.load_control_state().get("clock_offset") or 0)  # 서버 시계 기준 (만료 판단)
+        return {"decide": lambda d: self.usb.decide(d, time.time() + off), "has_allow": self.usb.has_allowlist()}
+
+    def _apply_storage_mode(self, mode: str, force: bool = False):
         """정책 적용. 실패하면 10분 뒤 다시 시도하고, 같은 실패는 한 번만 보고한다"""
+        sig = self._usb_sig(mode)
         if sys.platform != "win32":
-            self.storage_mode = mode
+            self.storage_mode, self.storage_sig = mode, sig
             return
         f = self.storage_fail
-        if f["mode"] == mode and time.time() - f["ts"] < POLICY_RETRY_SEC:
+        if not force and f["mode"] == sig and time.time() - f["ts"] < POLICY_RETRY_SEC:
             return
-        r = endpoint_telemetry.apply_storage_policy(mode)
+        r = endpoint_telemetry.apply_storage_policy(mode, **self._usb_kw())
+        self.usb_decisions = r.get("decisions") or []
         self.storage_mode = mode if r["ok"] else None
-        if r["ok"] or (mode, r["message"]) != (f["mode"], f["msg"]):
+        self.storage_sig = sig if r["ok"] else None
+        if r["ok"] or (sig, r["message"]) != (f["mode"], f["msg"]):
             with self.lock:
                 self.cmd_results.append({"type": "usb_storage_policy", "ok": r["ok"], "mode": mode,
                                          "out": r["message"][:250]})
             self.wake_event.set()
         self.storage_fail = {"mode": None, "ts": 0.0, "msg": ""} if r["ok"] else \
-            {"mode": mode, "ts": time.time(), "msg": r["message"]}
+            {"mode": sig, "ts": time.time(), "msg": r["message"]}
         self._write_status(storage_mode=mode, storage_ok=r["ok"])
+
+    # ------------------------------------------------------------------
+    # USB 저장매체 (v3.0 P3): 판정기 · 임시 허용 만료 · 변조 감지 · 사용 요청 · 오프라인 코드
+    # ------------------------------------------------------------------
+    def _server_now(self) -> float:
+        return time.time() + float(pkg_engine.load_control_state().get("clock_offset") or 0)
+
+    def _write_usb_status(self):
+        if not self.usb.active:
+            return
+        st = self.usb.app_status(self._server_now())
+        with self.lock:
+            st["pending_local"] = [{k: r[k] for k in ("rid", "mode", "minutes", "ts")} for r in self.pending_usb_requests]
+        self._write_status(usb=st)
+
+    def _usb_tick(self):
+        """임시 허용 만료를 PC에서 집행 (USB-3: 서버 연결과 무관하게 정시에 원래 정책으로)"""
+        if not self.usb.active:
+            return
+        ended = self.usb.expire(self._server_now())
+        if not ended:
+            return
+        mode = self.usb.effective_mode(self._server_now())
+        log.info("저장장치 임시 허용 %d건 종료 → '%s' 정책으로 복귀 (서버 연결 여부와 무관)", len(ended), mode)
+        self._apply_storage_mode(mode, force=True)
+        tid = self.tasks.start("security", "저장장치 임시 허용 종료")
+        self.tasks.finish(tid, True, "허용 기간이 끝나 회사 보안 정책으로 돌아갔습니다.")
+        self._write_usb_status()
+        self.wake_event.set()
+
+    def _usb_alert(self, kind: str, items: list[dict], repeat: float):
+        """변조·외부 차단 의심 기록 (같은 장치·같은 항목은 repeat 초에 한 번만)"""
+        now = time.time()
+        events = []
+        for it in items:
+            key = f"{kind}|{it.get('what')}|{it.get('device_id') or it.get('key', '')}|{it.get('name', '')}"
+            if now - self.usb_alerted.get(key, 0) < repeat:
+                continue
+            self.usb_alerted[key] = now
+            events.append({"uid": uuid.uuid4().hex, "category": "removable_storage", "event": kind,
+                           "details": {k: v for k, v in it.items() if v not in (None, "")}, "ts": now})
+        if events:
+            self._push_endpoint_events(events)
+            self.wake_event.set()
+        return events
+
+    def _usb_guard_loop(self):
+        """정책 키 변조는 변경 알림으로 즉시, 연결된 디스크 상태는 1분마다 점검 (U5)"""
+        if sys.platform != "win32":
+            return
+        last_dev = 0.0
+        while not self.stop_event.is_set():
+            changed = endpoint_telemetry.wait_policy_change(USB_REG_WAIT, self.stop_event)
+            if self.stop_event.is_set():
+                break
+            try:
+                self._usb_tick()
+                mode = self.storage_mode
+                if not self.usb.active or mode is None:
+                    continue
+                has_allow = self.usb.has_allowlist()
+                tamper = endpoint_telemetry.audit_policy_values(mode, has_allow)
+                external, unprocessed = [], False
+                st0 = endpoint_telemetry._load_state()
+                # 연결된 이동식 장치도, 비활성화·읽기 전용으로 만든 장치도 없으면 장치 조회(PowerShell)를 건너뛴다
+                need_dev = bool(endpoint_telemetry.current_storage_snapshot() or st0["disabled_ids"] or st0["readonly_ids"])
+                if need_dev and time.time() - last_dev >= USB_DEVICE_AUDIT:
+                    last_dev = time.time()
+                    present = endpoint_telemetry.storage_devices()
+                    decide = self._usb_kw()["decide"]
+                    t2, external = endpoint_telemetry.audit_devices(present, decide)
+                    tamper += t2
+                    st = endpoint_telemetry._load_state()
+                    for d in present:
+                        if d.get("kind") not in endpoint_telemetry.DISK_KINDS:
+                            continue
+                        v = decide(d)[0]
+                        if (v == "blocked" and d["device_id"] not in st["disabled_ids"] and d.get("cm_error", 0) == 0) \
+                                or (v == "readonly" and not d.get("read_only") and d.get("disk_number", -1) >= 0
+                                    and d["device_id"] not in st["readonly_ids"]):
+                            unprocessed = True
+                if tamper or unprocessed:
+                    if tamper:
+                        log.warning("저장장치 정책 변조 감지 %d건 → 즉시 다시 적용%s", len(tamper),
+                                    " (정책 키 알림)" if changed else "")
+                    self._apply_storage_mode(mode, force=True)
+                    sent = self._usb_alert("tamper", tamper, USB_ALERT_REPEAT)
+                    if sent:
+                        tid = self.tasks.start("security", "저장장치 정책 변조 감지")
+                        self.tasks.finish(tid, False, "바뀐 보안 설정을 회사 정책으로 되돌렸습니다.")
+                if external:
+                    self._usb_alert("external", external, 6 * 3600)
+            except Exception:  # noqa: BLE001
+                log.exception("저장장치 정책 점검 오류")
+                self.stop_event.wait(USB_REG_WAIT)
+
+    def _load_usb_requests(self) -> list[dict]:
+        try:
+            with open(USB_REQ_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return [r for r in data if isinstance(r, dict) and r.get("rid")][-10:] if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_usb_requests_locked(self):
+        try:
+            tmp = USB_REQ_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.pending_usb_requests, f, ensure_ascii=False)
+            os.replace(tmp, USB_REQ_FILE)
+        except OSError:
+            pass
+
+    def _pipe_handler(self, msg: dict, user: str) -> dict:
+        """에이전트 앱 요청 처리 (user: 파이프 가장으로 확인한 Windows 계정)"""
+        op = msg.get("op")
+        if op == "status":
+            return {"ok": True, "usb": self.usb.app_status(self._server_now()) if self.usb.active else None}
+        if not self.usb.active:
+            return {"ok": False, "message": "관제 서버가 아직 이 기능을 지원하지 않습니다 (서버 v3.4 이상 필요)."}
+        if op == "usb_request":
+            mode = msg.get("mode")
+            try:
+                minutes = int(msg.get("minutes") or 0)
+            except (TypeError, ValueError):
+                minutes = 0
+            reason = " ".join(str(msg.get("reason") or "").split())[:200]
+            reason = "".join(ch for ch in reason if ord(ch) >= 32)
+            if mode not in ("allow", "readonly") or minutes not in USB_REQUEST_MINUTES:
+                return {"ok": False, "message": "사용 방식과 기간을 다시 선택하세요."}
+            if len(reason) < 2:
+                return {"ok": False, "message": "사용 사유를 입력하세요."}
+            server_pending = [r for r in self.usb.s.get("requests", []) if r.get("state") == "requested"]
+            with self.lock:
+                if len(self.pending_usb_requests) + len(server_pending) >= USB_PENDING_MAX:
+                    return {"ok": False, "message": f"처리를 기다리는 요청이 {USB_PENDING_MAX}건 있습니다. 결과를 기다려 주세요."}
+                rid = uuid.uuid4().hex
+                self.pending_usb_requests.append({"rid": rid, "mode": mode, "minutes": minutes, "reason": reason,
+                                                  "user": str(user or "")[:64], "ts": time.time()})
+                self._save_usb_requests_locked()
+            self._write_usb_status()
+            self.wake_event.set()
+            log.info("USB 사용 요청 접수 (%s, %d분) → 서버 전달", mode, minutes)
+            return {"ok": True, "rid": rid, "message": "요청을 보냈습니다. 관리자가 승인하면 바로 사용할 수 있습니다."}
+        if op == "offline_code":
+            mid = (self.ident or {}).get("machine_id") or ""
+            if not mid:
+                return {"ok": False, "message": "PC 등록 정보를 확인할 수 없습니다."}
+            ok, message, grant = self.usb.redeem(str(msg.get("code") or ""), mid, self._server_now())
+            if not ok:
+                log.warning("오프라인 코드 확인 실패: %s", message)
+                return {"ok": False, "message": message}
+            log.info("오프라인 코드로 저장장치 임시 허용 시작 (%s, %s분)", grant["mode"], grant["minutes"])
+            self._apply_storage_mode(self.usb.effective_mode(self._server_now()), force=True)
+            tid = self.tasks.start("security", "오프라인 코드로 저장장치 임시 허용")
+            self.tasks.finish(tid, True, message)
+            self._write_usb_status()
+            self.wake_event.set()
+            return {"ok": True, "message": message, "until": grant["until"]}
+        return {"ok": False, "message": "지원하지 않는 요청입니다."}
 
     def _apply_security_log_size(self, mb):
         """콘솔 설정의 보안 로그 최대 크기 적용 (작을 때만 늘림). 같은 실패는 한 번만 보고"""
@@ -625,6 +847,9 @@ class AgentWorker:
             pkg_engine.save_control_state(usb=new)
 
     def _check_storage_expiry(self):
+        if self.usb.active:
+            self._usb_tick()
+            return
         st = pkg_engine.load_control_state()
         usb = st.get("usb") or {}
         until = usb.get("temp_until")
@@ -642,6 +867,15 @@ class AgentWorker:
 
     def _restore_storage_on_start(self):
         """서비스 시작 시 마지막으로 받은 정책을 먼저 적용 (서버가 꺼져 있어도 통제 유지)"""
+        if self.usb.active:
+            self.usb.expire(time.time())
+            mode = self.usb.effective_mode(time.time())
+            if mode in ("readonly", "block") or self.usb.has_allowlist():
+                log.info("마지막 저장장치 정책 '%s' 을(를) 시작 시 다시 적용 (승인 목록 %d건)", mode,
+                         len(self.usb.s.get("allow", [])))
+                self._apply_storage_mode(mode)
+            self._write_usb_status()
+            return
         usb = pkg_engine.load_control_state().get("usb") or {}
         if usb.get("mode") in ("readonly", "block"):
             log.info("마지막 저장장치 정책 '%s' 을(를) 시작 시 다시 적용", usb["mode"])
@@ -904,6 +1138,8 @@ class AgentWorker:
         threading.Thread(target=self._bg_worker, daemon=True).start()
         threading.Thread(target=self._pkg_worker, daemon=True).start()
         threading.Thread(target=self._reg_guard_loop, name="AuroEPP-RegGuard", daemon=True).start()
+        threading.Thread(target=self._usb_guard_loop, name="AuroEPP-UsbGuard", daemon=True).start()
+        user_pipe.serve(self.stop_event, self._pipe_handler)
         endpoint_telemetry.start_event_monitor(self.stop_event, self._queue_endpoint_events)
         if sys.platform == "win32":
             threading.Thread(target=self._file_audit_loop, name="AuroEPP-FileAudit", daemon=True).start()
@@ -987,8 +1223,24 @@ class AgentWorker:
                     "board_serial": hw_specs.get("board_serial", ""),
                     "ack_supported": True,
                     "acks": ack_payload,
-                    "caps": ["wu_job", "urules", "mwin", "reg2"],
+                    "caps": ["wu_job", "urules", "mwin", "reg2", "usb2"],
                 }
+                with self.lock:
+                    usb_req_payload = list(self.pending_usb_requests)
+                usb_off_payload = self.usb.offline_unreported() if self.usb.active else []
+                usb_state_payload = None
+                if self.usb.active:
+                    usb_state_payload = {"mode": self.storage_mode, "applied_sig": self.storage_sig == self._usb_sig(
+                        self.usb.effective_mode(self._server_now())), "devices": self.usb_decisions[:20],
+                        "allow_count": len(self.usb.s.get("allow", [])), "hash": self.usb.s.get("hash", "")}
+                    if json.dumps(usb_state_payload, sort_keys=True) == self.usb_state_sent:
+                        usb_state_payload = None
+                if usb_req_payload:
+                    body["usb_requests"] = usb_req_payload
+                if usb_off_payload:
+                    body["usb_offline"] = usb_off_payload
+                if usb_state_payload is not None:
+                    body["usb_state"] = usb_state_payload
                 if wu_payload:
                     body["wu_jobs"] = wu_payload
                 reg_report = self.reg.compliance_report()
@@ -1076,6 +1328,15 @@ class AgentWorker:
                         self.wu_store.mark_sent(wu_payload)
                     if reg_report:
                         self.reg.mark_sent(reg_report)
+                    if usb_req_payload:
+                        sent_r = {r["rid"] for r in usb_req_payload}
+                        with self.lock:
+                            self.pending_usb_requests = [r for r in self.pending_usb_requests if r["rid"] not in sent_r]
+                            self._save_usb_requests_locked()
+                    if usb_off_payload:
+                        self.usb.mark_reported({g["id"] for g in usb_off_payload})
+                    if usb_state_payload is not None:
+                        self.usb_state_sent = json.dumps(usb_state_payload, sort_keys=True)
 
                     if not res.get("_rejected"):
                         self.global_rules = res.get("rules", [])
@@ -1093,9 +1354,18 @@ class AgentWorker:
                             pkg_engine.save_control_state(security_log_mb=seclog)
                             if sys.platform == "win32":
                                 threading.Thread(target=self._apply_security_log_size, args=(seclog,), daemon=True).start()
-                        self._remember_storage(desired_mode, usb.get("temp_until"), usb.get("temp_prev") or "")
-                        if desired_mode != self.storage_mode:
-                            self._apply_storage_mode(desired_mode)
+                        if usb.get("v") == 2:
+                            # v3.0 P3: 그룹/PC 정책 + 임시 허용 + 승인 목록 → PC에서 장치별 판정
+                            self.usb.set_control(usb)
+                            self.usb.expire(self._server_now())
+                            desired_mode = self.usb.effective_mode(self._server_now())
+                            if desired_mode != self.storage_mode or self._usb_sig(desired_mode) != self.storage_sig:
+                                self._apply_storage_mode(desired_mode)
+                            self._write_usb_status()
+                        else:
+                            self._remember_storage(desired_mode, usb.get("temp_until"), usb.get("temp_prev") or "")
+                            if desired_mode != self.storage_mode:
+                                self._apply_storage_mode(desired_mode)
 
                     # 서버 명령 처리 (같은 명령이 다시 와도 한 번만 실행하고 수신 확인만 다시 보냄)
                     for cmd in res.get("commands", []):

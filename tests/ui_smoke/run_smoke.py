@@ -152,6 +152,38 @@ def seed(srv_dir):
                                  "results": [{"type": "reg_query", "ok": True, "qid": q["id"], "out": "",
                                               "values": [{"sid": sid, "user": "SYN\\user01", "exists": True,
                                                           "type": "SZ", "value": "300"}]}]}, headers=syn1)
+    # v3.0 P3 합성 데이터 (SYN-2 = 에이전트 1.6.0): ring1 그룹 정책 '차단', 승인 USB 1건, SYN-1 콘솔 임시 허용,
+    # SYN-2 의 USB 사용 요청 1건·연결/승인 USB/변조/외부 차단 의심 기록·장치 판정 보고, 오프라인 코드 발급 1건
+    # (합성 VID·PID·시리얼·계정, 실제 장치 아님)
+    syn2 = {"X-Machine-ID": "SYN-2", "X-Agent-Token": "tok2" * 8}
+    call("/api/usb/policies/ring1", {"mode": "block"}, t, method="PUT")
+    call("/api/usb/allowlist", {"vid": "0781", "pid": "5581", "serial": "SYNUSB0001", "label": "합성 보안 USB 01",
+                                "mode": "allow", "scope": "all", "note": "합성 데이터"}, t)
+    call("/api/usb/grants", {"machine_ids": ["SYN-1"], "mode": "readonly", "minutes": 240, "reason": "합성 감사 자료 확인"}, t)
+    dev_ok = {"kind": "usb_disk", "model": "합성 보안 USB 01", "size_gb": 32, "drives": "F:", "vid": "0781",
+              "pid": "5581", "usb_serial": "SYNUSB0001"}
+    dev_x = {"kind": "usb_disk", "model": "합성 개인 USB", "size_gb": 64, "drives": "", "vid": "1234", "pid": "ABCD",
+             "usb_serial": "SYNPERSONAL9"}
+    now = time.time()
+    call("/api/agents/checkin", {
+        "hostname": "PC-SAMPLE-02", "agent_ver": "1.6.0", "ack_supported": True,
+        "usb_requests": [{"rid": "syn-req-1", "mode": "readonly", "minutes": 240, "reason": "합성 고객사 발표 자료 수령",
+                          "user": "SYN\\user02", "ts": now - 300}],
+        "usb_state": {"mode": "block", "devices": [dict(dev_ok, label=dev_ok["model"], decision="allowed", why="allowlist:a1"),
+                                                   dict(dev_x, label=dev_x["model"], decision="blocked", why="policy")]},
+        "endpoint_events": [
+            {"uid": "syn-usb-1", "category": "removable_storage", "event": "allowlisted", "ts": now - 240,
+             "details": dict(dev_ok, decision="allowed", why="allowlist:a1")},
+            {"uid": "syn-usb-2", "category": "removable_storage", "event": "blocked", "ts": now - 200,
+             "details": dict(dev_x, decision="blocked", why="policy")},
+            {"uid": "syn-usb-3", "category": "removable_storage", "event": "tamper", "ts": now - 100,
+             "details": {"what": "policy", "key": "SOFTWARE\\Policies\\Microsoft\\Windows\\RemovableStorageDevices",
+                         "name": "Deny_All"}},
+            {"uid": "syn-usb-4", "category": "removable_storage", "event": "external", "ts": now - 60,
+             "details": dict(dev_ok, what="device_error", code=43, label=dev_ok["model"])},
+        ],
+    }, headers=syn2)
+    call("/api/usb/offline-codes", {"machine_id": "SYN-2", "mode": "allow", "minutes": 120, "reason": "합성 출장 현장 점검"}, t)
     call("/api/auth/logout", {}, t)
     # 로그인 시 '콘솔 시작 검색'이 온라인 PC를 대상으로 하도록 마지막 통신 시각을 현재로
     c = sqlite3.connect(os.path.join(srv_dir, "aurora_enterprise.db"))
