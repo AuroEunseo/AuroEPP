@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { X, Download, EyeOff, Eye, ShieldOff, RefreshCw, Trash2, History, Undo2, Wrench, Clock, Package } from 'lucide-react';
 import { Agent, AgentDetail, QueuedCommand, RegistryChange, UpdateItem, WuJob } from '../types';
 import { WuJobBadge, WU_CANCELLABLE } from './updates/WuJobBadge';
+import { RegPcSection } from './registry/RegPcSection';
 import { useConsole } from '../context/ConsoleContext';
 import { apiFetch, errorMessage } from '../api';
 import { DeploymentBadge } from './programs/DeploymentBadge';
@@ -541,13 +542,29 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
           </div>
         )}
 
+        {/* v3.0 P2: 레지스트리 정책 준수 현황 + PC 전용 정책 */}
+        {detail && (
+          <RegPcSection
+            machineId={agent.machine_id}
+            hostname={agent.hostname}
+            isAdmin={isAdmin}
+            reg2={detail.reg2}
+            compliance={detail.reg_compliance || []}
+            pcItems={detail.pc_policy || []}
+            onSaved={() => {
+              loadDetail();
+              onRefresh();
+            }}
+          />
+        )}
+
         {/* 레지스트리 변경 이력 + 롤백 */}
         <div>
           <h4 style={sectionTitle}>
             <Wrench size={14} /> 레지스트리 변경 이력 ({changes.length}건)
           </h4>
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8 }}>
-            정책 적용으로 실제 값이 바뀐 경우만 기록됩니다. 롤백하면 변경 전 값으로 되돌리며, 롤백도 이력에 남습니다.
+            정책 적용으로 실제 값이 바뀐 경우만 기록됩니다. 롤백하면 변경 전 값으로 되돌리며, 그 값은 다음 정책 변경 전까지 다시 적용하지 않습니다.
           </div>
           {changes.length === 0 ? (
             <div style={{ ...subCard, padding: 18, textAlign: 'center', fontSize: 12, color: 'var(--text-muted)' }}>
@@ -562,10 +579,15 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontWeight: 700, fontSize: 12.5 }}>{summarizeChange(c)}</div>
                       <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 3 }}>
-                        {c.source === 'rollback' ? '롤백으로 변경' : `정책 적용 (${c.policy_hash || '-'})`} · {fmtTs(c.ts)}
+                        {c.source === 'rollback'
+                          ? '롤백으로 변경'
+                          : c.source === 'drift'
+                            ? `PC에서 값이 바뀌어 정책 값으로 되돌림 (${c.policy_hash || '-'})`
+                            : `정책 적용 (${c.policy_hash || '-'})`}{' '}
+                        · {fmtTs(c.ts)}
                       </div>
                       <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 3, wordBreak: 'break-all' }}>
-                        HKLM\{c.path}\{c.name} : {describeValue(c.name, c.old_exists, c.old_value)} →{' '}
+                        {c.path.startsWith('HKU\\') ? c.path : `HKLM\\${c.path}`}\{c.name} : {describeValue(c.name, c.old_exists, c.old_value)} →{' '}
                         {describeValue(c.name, c.new_exists, c.new_value)}
                       </div>
                       {c.rollback_msg && (

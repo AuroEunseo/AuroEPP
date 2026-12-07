@@ -310,6 +310,12 @@ export const ManagedPcsPage: React.FC = () => {
                     <span className={`badge ${isApplied(a) ? 'badge-ok' : 'badge-warn'}`}>
                       {isApplied(a) ? '적용됨' : '대기'}
                     </span>
+                    {!!a.reg_comp?.failed && (
+                      <div style={{ marginTop: 4 }}><span className="badge badge-danger" title="레지스트리 정책 적용 실패 항목">실패 {a.reg_comp.failed}</span></div>
+                    )}
+                    {!a.reg_comp?.failed && !!a.reg_comp?.reapplied && (
+                      <div style={{ marginTop: 4 }}><span className="badge badge-warn" title="24시간 안에 PC에서 값이 바뀌어 되돌린 항목">재적용 {a.reg_comp.reapplied}</span></div>
+                    )}
                   </td>
                   <td>
                     <span className={`badge ${modeClass(a.usb_mode || (a.usb_storage_blocked ? 'block' : 'allow'))}`}>

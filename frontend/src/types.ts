@@ -148,14 +148,105 @@ export interface Agent {
   board_serial?: string;
   /** 진행 중이거나 최근(3일) 끝난 업데이트 설치 작업 */
   wu_job?: WuJob | null;
+  /** v3.0 P2: 구버전 에이전트라 보내지 않은 정책 항목 수, PC 전용 정책 수, 정책 준수 집계 */
+  policy_skipped?: number;
+  pc_policy_count?: number;
+  reg_comp?: RegCompSummary | null;
 }
 
+/** v3.0 P2: 레지스트리 값 형식 (DWORD·SZ 외 4종 추가) */
+export type RegType = 'DWORD' | 'QWORD' | 'SZ' | 'EXPAND_SZ' | 'MULTI_SZ' | 'BINARY';
+
 export interface PolicyItem {
+  hive?: 'HKLM' | 'HKCU'; // 없으면 HKLM (이전 형식)
+  path: string;
+  name: string;
+  type: RegType;
+  value: string | number | string[];
+  op?: 'delete';
+  note?: string;
+}
+
+export interface RegBlockDef {
+  id: string;
+  title: string;
+  desc: string;
+  hive?: 'HKLM' | 'HKCU';
   path: string;
   name: string;
   type: 'DWORD' | 'SZ';
-  value: string | number;
-  op?: 'delete';
+  enabledValue: number | string;
+  disabledValue: number | string;
+  hasParam?: 'days' | 'version';
+  paramName?: string;
+}
+
+export interface RegTemplateDef {
+  id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  items: PolicyItem[];
+  created_by?: string;
+}
+
+export type RegCompState = 'compliant' | 'reapplied' | 'failed' | 'pending' | 'suspended';
+
+export interface RegCompRow {
+  key: string;
+  hive: string;
+  path: string;
+  name: string;
+  state: RegCompState;
+  msg: string;
+  drifts: number;
+  users: number;
+  checked_at?: number;
+}
+
+export interface RegCompSummary {
+  compliant: number;
+  reapplied: number;
+  failed: number;
+  pending: number;
+  suspended: number;
+  total: number;
+}
+
+export interface RegCompItem extends Omit<RegCompRow, 'state' | 'msg' | 'drifts' | 'users'>, Omit<RegCompSummary, 'total'> {
+  agents: (RegCompRow & { machine_id: string; hostname: string })[];
+}
+
+export interface RegQueryInfo {
+  id: number;
+  hive: string;
+  path: string;
+  name: string;
+  target: string;
+  target_count: number;
+  skipped: number;
+  received: number;
+  created_by: string;
+  created_at: number;
+}
+
+export interface RegQueryValue {
+  sid: string;
+  user: string;
+  exists: boolean;
+  type: string;
+  value: string;
+}
+
+export interface RegQueryResultRow {
+  machine_id: string;
+  hostname: string;
+  ring: string;
+  online: boolean;
+  ok: boolean;
+  msg: string;
+  values: RegQueryValue[];
+  received_at: number;
 }
 
 export interface KbRule {
@@ -201,7 +292,7 @@ export interface DashboardState {
 export interface RegistryChange {
   id: number;
   ts: number;
-  source: 'policy' | 'rollback';
+  source: 'policy' | 'rollback' | 'drift';
   policy_hash: string;
   path: string;
   name: string;
@@ -238,6 +329,9 @@ export interface AgentDetail {
   wu_jobs?: WuJob[];
   wu_failed?: Record<string, WuFailure>;
   wu_supports_jobs?: boolean;
+  reg_compliance?: RegCompRow[];
+  pc_policy?: PolicyItem[];
+  reg2?: boolean;
 }
 
 export interface NotificationItem {

@@ -3,8 +3,22 @@ import { Code2, Edit3, Plus, Trash2 } from 'lucide-react';
 import { ApiError, apiFetch, errorMessage } from '../api';
 import { useConsole } from '../context/ConsoleContext';
 import { REGISTRY_BLOCKS, PolicyBlockDef } from '../constants/registryBlocks';
+import { PolicyItem } from '../types';
+import { RegItemEditor } from '../components/registry/RegItemEditor';
+import { RegTemplatesPanel } from '../components/registry/RegTemplatesPanel';
+import { RegCompliancePanel } from '../components/registry/RegCompliancePanel';
+import { RegQueryPanel } from '../components/registry/RegQueryPanel';
+import { itemHive, mergeItems } from '../components/registry/regUtil';
 
-/** 3-1. 레지스트리 정책 관리 (배포 그룹 선택·생성·이름 변경·삭제 + 정책 블록 편집) */
+type Tab = 'edit' | 'templates' | 'compliance' | 'query';
+const TABS: [Tab, string][] = [
+  ['edit', '정책 편집'],
+  ['templates', '템플릿'],
+  ['compliance', '준수 현황'],
+  ['query', '값 조회'],
+];
+
+/** 3-1. 레지스트리 정책 관리 (배포 그룹 + 정책 블록·사용자 지정·템플릿·준수 현황·값 조회, v3.0 P2) */
 export const PolicyRegistryPage: React.FC = () => {
   const { state, fetchState, setLeaveGuard, role } = useConsole();
 
@@ -15,10 +29,14 @@ export const PolicyRegistryPage: React.FC = () => {
   const [showRawJson, setShowRawJson] = useState(false);
   const [ringModalMode, setRingModalMode] = useState<'none' | 'create' | 'rename'>('none');
   const [ringNameInput, setRingNameInput] = useState('');
-  const [customPath, setCustomPath] = useState('');
-  const [customName, setCustomName] = useState('');
-  const [customType, setCustomType] = useState<'DWORD' | 'SZ'>('DWORD');
-  const [customValue, setCustomValue] = useState('');
+  const [tab, setTab] = useState<Tab>('edit');
+  // 정책 블록 정의는 서버가 내려준다 (v3.0 P2). 서버가 응답하지 않으면 콘솔에 내장된 정의로 대체
+  const [blocks, setBlocks] = useState<PolicyBlockDef[]>(REGISTRY_BLOCKS);
+  useEffect(() => {
+    apiFetch<{ blocks: PolicyBlockDef[] }>('/reg/blocks')
+      .then((r) => r.blocks?.length && setBlocks(r.blocks))
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     if (state && state.policies[ringTab] && loadedRing !== ringTab) {
@@ -46,12 +64,12 @@ export const PolicyRegistryPage: React.FC = () => {
 
   // 레지스트리 블록 조작 헬퍼
   const getItemValue = (path: string, name: string) =>
-    draftItems.find((x) => x.path === path && x.name === name)?.value;
+    draftItems.find((x) => x.path === path && x.name === name && itemHive(x) === 'HKLM')?.value;
 
   const setItemValue = (path: string, name: string, type: 'DWORD' | 'SZ', value: number | string) => {
     setDraftItems((prev) => {
       const next = [...prev];
-      const idx = next.findIndex((x) => x.path === path && x.name === name);
+      const idx = next.findIndex((x) => x.path === path && x.name === name && itemHive(x) === 'HKLM');
       if (idx >= 0) {
         next[idx] = { ...next[idx], type, value };
       } else {
@@ -77,29 +95,20 @@ export const PolicyRegistryPage: React.FC = () => {
     }
   };
 
-  const addCustomPolicy = () => {
-    const suffix = customPath.trim().replace(/^\\+|\\+$/g, '');
-    const name = customName.trim();
-    if (!suffix || !name) return alert('하위 키 경로와 값 이름을 입력하세요.');
-    let value: string | number = customValue;
-    if (customType === 'DWORD') {
-      if (!/^\d+$/.test(customValue.trim())) return alert('DWORD는 0 이상의 정수로 입력하세요.');
-      value = Number(customValue);
-      if (!Number.isSafeInteger(value) || value > 4294967295) return alert('DWORD 범위(0~4294967295)를 벗어났습니다.');
-    }
-    const path = `SOFTWARE\\Policies\\${suffix}`;
-    setDraftItems((prev) => {
-      const next = prev.filter((item) => !(item.path?.toUpperCase() === path.toUpperCase() && item.name?.toUpperCase() === name.toUpperCase()));
-      next.push({ path, name, type: customType, value });
-      return next;
-    });
-    setCustomName('');
-    setCustomValue('');
+  const isBlockItem = (item: PolicyItem) =>
+    itemHive(item) === 'HKLM' &&
+    blocks.some((block) =>
+      block.path.toUpperCase() === String(item.path || '').toUpperCase() &&
+      [block.name, block.paramName, block.hasParam === 'version' ? 'ProductVersion' : undefined]
+        .filter(Boolean)
+        .some((n) => String(n).toUpperCase() === String(item.name || '').toUpperCase())
+    );
+  const customItems = draftItems.filter((item) => !isBlockItem(item));
+  const setCustomItems = (next: PolicyItem[]) => setDraftItems([...draftItems.filter(isBlockItem), ...next]);
+  const applyTemplate = (items: PolicyItem[]) => {
+    setDraftItems((prev) => mergeItems(prev, items));
+    setTab('edit');
   };
-
-  const customItems = draftItems.filter((item) => !REGISTRY_BLOCKS.some((block) =>
-    block.path.toUpperCase() === String(item.path || '').toUpperCase() && block.name.toUpperCase() === String(item.name || '').toUpperCase()
-  ));
 
   const savePolicyBlocks = async () => {
     try {
@@ -240,42 +249,43 @@ export const PolicyRegistryPage: React.FC = () => {
             </form>
           )}
 
-          <button onClick={() => setShowRawJson((v) => !v)} className="btn btn-ghost">
-            <Code2 size={14} /> {showRawJson ? '기능 블록 보기' : '원본 JSON'}
-          </button>
+          {tab === 'edit' && (
+            <button onClick={() => setShowRawJson((v) => !v)} className="btn btn-ghost">
+              <Code2 size={14} /> {showRawJson ? '기능 블록 보기' : '원본 JSON'}
+            </button>
+          )}
           <button onClick={() => savePolicyBlocks().catch((e) => alert(errorMessage(e)))} className="btn btn-primary" disabled={role !== 'admin'}>
             정책 저장 및 즉시 배포
           </button>
         </div>
       </div>
 
+      <div className="chip-group" style={{ marginBottom: 14 }}>
+        {TABS.map(([k, t]) => (
+          <button key={k} className={`chip ${tab === k ? 'on' : ''}`} onClick={() => setTab(k)}>
+            {t}
+          </button>
+        ))}
+        {isDirty && <span className="badge badge-warn" style={{ alignSelf: 'center' }}>저장하지 않은 변경 있음</span>}
+      </div>
+
+      {tab === 'templates' && <RegTemplatesPanel ring={ringTab} customItems={customItems} onApply={applyTemplate} />}
+      {tab === 'compliance' && <RegCompliancePanel ring={ringTab} />}
+      {tab === 'query' && <RegQueryPanel />}
+
+      {tab === 'edit' && <>
       <section className="glass-card panel" style={{ marginBottom: 16 }}>
         <div className="panel-header">
           <div><h3 className="panel-title">사용자 지정 레지스트리 정책</h3>
-            <p className="page-desc">HKLM\SOFTWARE\Policies 아래의 DWORD 또는 문자열 정책 값을 추가·수정·삭제 예약합니다. 저장하면 현재 배포 그룹 PC에 적용됩니다.</p>
+            <p className="page-desc">HKLM·HKCU 의 레지스트리 값을 6가지 형식으로 추가·수정·삭제 예약합니다. 저장하면 현재 배포 그룹 PC에 적용되고, 에이전트가 1분마다 점검해 바뀐 값을 되돌립니다.</p>
           </div>
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(180px, 1.6fr) minmax(130px, 1fr) 100px minmax(130px, 1fr) auto', gap: 8, alignItems: 'center' }}>
-          <label><span className="page-desc">하위 키 경로</span><input className="input-dark mono" value={customPath} onChange={(e) => setCustomPath(e.target.value)} placeholder="Microsoft\Windows\Example" /></label>
-          <label><span className="page-desc">값 이름</span><input className="input-dark mono" value={customName} onChange={(e) => setCustomName(e.target.value)} placeholder="ExampleValue" /></label>
-          <label><span className="page-desc">형식</span><select className="select-dark" value={customType} onChange={(e) => setCustomType(e.target.value as 'DWORD' | 'SZ')}><option value="DWORD">DWORD</option><option value="SZ">문자열</option></select></label>
-          <label><span className="page-desc">값</span><input className="input-dark mono" value={customValue} onChange={(e) => setCustomValue(e.target.value)} placeholder={customType === 'DWORD' ? '0' : 'value'} /></label>
-          <button className="btn btn-ghost" onClick={addCustomPolicy}><Plus size={13} /> 추가 / 수정</button>
-        </div>
-        {customItems.length > 0 && <div className="table-wrap" style={{ marginTop: 14 }}><table className="data-table">
-          <thead><tr><th>레지스트리 값</th><th>형식</th><th>정책 값</th><th>상태</th><th></th></tr></thead>
-          <tbody>{customItems.map((item, i) => <tr key={`${item.path}-${item.name}-${i}`}>
-            <td className="mono">HKLM\{item.path}\{item.name}</td><td>{item.type}</td>
-            <td className="mono">{item.op === 'delete' ? '삭제 예정' : String(item.value)}</td>
-            <td>{item.op === 'delete' ? '삭제 예약' : '적용 예정'}</td>
-            <td style={{ textAlign: 'right' }}>{item.op === 'delete' ? <button className="btn btn-ghost" onClick={() => setDraftItems((prev) => prev.map((x) => x === item ? (({ op, ...rest }) => rest)(x) : x))}>삭제 취소</button> : <button className="btn btn-rose" onClick={() => setDraftItems((prev) => prev.map((x) => x === item ? { ...x, op: 'delete' } : x))}>삭제 예약</button>}</td>
-          </tr>)}</tbody>
-        </table></div>}
+        <RegItemEditor items={customItems} onChange={setCustomItems} readOnly={role !== 'admin'} />
       </section>
 
       {!showRawJson ? (
         <div className="policy-blocks-grid">
-          {REGISTRY_BLOCKS.map((blk) => {
+          {blocks.map((blk) => {
             const curVal = getItemValue(blk.path, blk.name);
             const isEnabled = curVal === blk.enabledValue;
 
@@ -361,6 +371,7 @@ export const PolicyRegistryPage: React.FC = () => {
           />
         </section>
       )}
+      </>}
     </>
   );
 };
