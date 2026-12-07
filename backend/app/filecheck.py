@@ -8,8 +8,12 @@
 """
 import glob
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import zipfile
 
 IS_WIN = sys.platform == "win32"
 NOWIN = 0x08000000 if IS_WIN else 0
@@ -18,6 +22,8 @@ OLE_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
 
 def check_format(path: str, kind: str) -> str:
     """문제가 있으면 오류 메시지, 정상이면 ''"""
+    if kind == "driver":
+        return check_driver_zip(path)
     try:
         with open(path, "rb") as f:
             head = f.read(4096)
@@ -86,3 +92,108 @@ def scan_malware(path: str) -> str:
 
 
 SIG_LABEL = {"valid": "서명 유효", "unsigned": "서명 없음", "invalid": "서명 손상·불일치", "unknown": "확인 불가"}
+
+
+# ==========================================================
+# 드라이버 묶음 (v3.0 P4): INF + SYS + CAT 를 담은 zip
+# ==========================================================
+DRV_MAX_FILES = 3000
+DRV_MAX_BYTES = 2 * 1024 ** 3
+
+
+def check_driver_zip(path: str) -> str:
+    """zip 구조 검사: 경로 탈출·절대 경로 금지, 크기 제한, .inf 와 .cat 필수"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            bad = z.testzip()
+    except (zipfile.BadZipFile, OSError) as e:
+        return f"zip 압축 파일 형식이 아닙니다: {e}"
+    if bad:
+        return f"압축이 손상되었습니다: {bad}"
+    if len(infos) > DRV_MAX_FILES:
+        return f"압축 안의 파일이 너무 많습니다 ({len(infos)}개, 최대 {DRV_MAX_FILES}개)."
+    if sum(i.file_size for i in infos) > DRV_MAX_BYTES:
+        return "압축을 풀면 2GB 를 넘습니다."
+    names = [i.filename.replace("\\", "/") for i in infos]
+    for n in names:
+        if n.startswith("/") or re.match(r"^[A-Za-z]:", n) or ".." in n.split("/"):
+            return f"허용되지 않는 경로가 들어 있습니다: {n[:80]}"
+    if not any(n.lower().endswith(".inf") for n in names):
+        return "압축 안에 드라이버 설치 정보(.inf) 파일이 없습니다."
+    if not any(n.lower().endswith(".cat") for n in names):
+        return "압축 안에 카탈로그(.cat) 파일이 없습니다 — 서명되지 않은 드라이버는 등록할 수 없습니다."
+    return ""
+
+
+def _inf_text(raw: bytes) -> str:
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", errors="ignore")
+    if raw[:3] == b"\xef\xbb\xbf":
+        return raw[3:].decode("utf-8", errors="ignore")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp949", errors="ignore")
+
+
+def parse_inf(text: str) -> dict:
+    """[Version] 섹션의 DriverVer·Provider·Class 와 [Strings] 치환"""
+    strings, version, section = {}, {}, ""
+    for line in text.splitlines():
+        line = line.split(";", 1)[0].strip()
+        if not line:
+            continue
+        m = re.match(r"^\[(.+)\]$", line)
+        if m:
+            section = m.group(1).strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        v = v.strip().strip('"')
+        if section == "version":
+            version[k.lower()] = v
+        elif section == "strings":
+            strings[k.lower()] = v
+
+    def sub(v: str) -> str:
+        return re.sub(r"%([^%]+)%", lambda mm: strings.get(mm.group(1).lower(), mm.group(0)), v or "")
+
+    dv = [x.strip() for x in sub(version.get("driverver", "")).split(",")]
+    date = ""
+    m = re.match(r"(\d{1,2})/(\d{1,2})/(\d{4})", dv[0] if dv else "")
+    if m:
+        date = f"{m.group(3)}-{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+    return {"provider": sub(version.get("provider", ""))[:128], "cls": sub(version.get("class", ""))[:64],
+            "version": (dv[1] if len(dv) > 1 else "")[:64], "date": date}
+
+
+def driver_meta(path: str) -> dict:
+    """INF 정보(첫 INF 기준) + 카탈로그 서명 상태 (모든 .cat 이 유효해야 valid)"""
+    infs, metas = [], []
+    with zipfile.ZipFile(path) as z:
+        for i in z.infolist():
+            if i.filename.lower().endswith(".inf") and i.file_size < 8 * 1024 * 1024:
+                infs.append(os.path.basename(i.filename))
+                metas.append(parse_inf(_inf_text(z.read(i))))
+        cats = [i for i in z.infolist() if i.filename.lower().endswith(".cat")]
+        sig, signer = "unknown", ""
+        if IS_WIN and cats:
+            work = tempfile.mkdtemp(prefix="aurora_cat_")
+            try:
+                states = []
+                for n, c in enumerate(cats[:50]):
+                    target = os.path.join(work, f"{n}.cat")
+                    with open(target, "wb") as f:
+                        f.write(z.read(c))
+                    states.append(check_signature(target))
+                sts = {st for st, _ in states}
+                sig = "valid" if sts == {"valid"} else ("invalid" if "invalid" in sts else
+                                                         "unsigned" if "unsigned" in sts else "unknown")
+                signer = next((sg for st, sg in states if sg), "")
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+    first = next((m for m in metas if m["version"]), metas[0] if metas else {})
+    return {"infs": infs[:20], "cats": len(cats), "provider": first.get("provider", ""), "cls": first.get("cls", ""),
+            "version": first.get("version", ""), "date": first.get("date", ""), "sig_status": sig, "sig_signer": signer}

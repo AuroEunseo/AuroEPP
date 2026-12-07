@@ -49,6 +49,7 @@ const norm = (t) =>
     [sub('Windows 업데이트 규칙'), 'policy_rules'],
     [sub('저장장치 정책'), 'device_storage'],
     [sub('파일 반출 기록'), 'device_logs'],
+    [top('드라이버 관리'), 'drivers'],
     [top('프로그램 관리'), 'programs'],
     [top('알림'), 'notifications'],
     [top('로그 관리'), 'logs'],
@@ -112,6 +113,18 @@ const norm = (t) =>
   await p.click('.chip:has-text("저장장치 연결·차단")');
   await p.waitForTimeout(900);
   await shot('device_logs_usb');
+
+  // v3.0 P4: 드라이버 관리 — 인벤토리 펼침 · 문제 장치 · 드라이버 배포 · 버전 고정·롤백
+  await p.click(top('드라이버 관리'));
+  await p.waitForTimeout(800);
+  await p.click('tr.drv-row >> nth=0');
+  await p.waitForTimeout(900);
+  await shot('drivers_expand');
+  for (const [label, key] of [['문제 장치', 'drivers_problems'], ['드라이버 배포', 'drivers_deploy'], ['버전 고정 · 롤백', 'drivers_pins']]) {
+    await p.click(`.chip:has-text("${label}")`);
+    await p.waitForTimeout(900);
+    await shot(key);
+  }
 
   await p.click(sub('Windows 업데이트 규칙'));
   await p.waitForTimeout(400);

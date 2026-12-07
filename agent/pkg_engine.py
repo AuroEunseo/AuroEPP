@@ -3,7 +3,7 @@
 - 서버 서명 공개키 고정(최초 연결 시 저장, 이후 변경 거부) + 명령 서명 검증
 - 설치된 프로그램 목록 수집 ('프로그램 추가/제거' 레지스트리)
 - 설치 파일 다운로드(진행률) + SHA-256·크기 검증, 같은 파일은 캐시 재사용
-- MSI: msiexec /qn 무인 설치·삭제, EXE: 등록된 무인 옵션으로 실행
+- MSI: msiexec /qn 무인 설치·삭제, EXE: 등록된 무인 옵션으로 실행, 드라이버(zip): 서명 확인 후 pnputil (v3.0 P4)
 - 제한 시간 초과 시 설치 프로세스를 강제 종료 (SYSTEM 권한이라 설치 화면이 보이지 않아 멈출 수 있음)
 """
 import base64
@@ -427,6 +427,15 @@ def log_tail(path: str, max_chars: int = 600) -> str:
 
 def install(path: str, body: dict) -> tuple[int, str]:
     os.makedirs(LOG_DIR, exist_ok=True)
+    if body["kind"] == "driver":
+        # v3.0 P4: INF 드라이버 묶음(zip) — 카탈로그 서명 확인 후 pnputil 로 설치 (wmi_inv.py)
+        if not os.path.exists(path) or _sha256(path) != body["sha256"]:
+            raise PackageError("실행 직전 설치 파일 확인 실패 (SHA-256 불일치) — 실행하지 않음")
+        import wmi_inv
+        try:
+            return wmi_inv.install_zip(path, body)
+        except wmi_inv.DriverError as e:
+            raise PackageError(str(e)[:900], exit_code=e.exit_code)
     args = (body.get("install_args") or "").strip()
     # 설치 옵션의 {LOG} 는 이 PC의 설치 로그 경로로 바뀐다 (예: Kaspersky "/s /pLOG={LOG}", InstallShield "/l*v {LOG}")
     exe_log = os.path.join(LOG_DIR, f"install_{body['deployment_id']}.log")
@@ -504,6 +513,8 @@ def check_uninstaller(cmd: str) -> None:
 
 
 def uninstall(body: dict) -> tuple[int, str]:
+    if body.get("kind") == "driver":
+        raise PackageError("드라이버는 삭제 대신 [드라이버 관리 › 롤백]으로 이전 버전으로 되돌립니다.")
     timeout = int(body.get("timeout_min") or 30)
     if (body.get("uninstall_cmd") or "").strip():
         code = _run(body["uninstall_cmd"].strip(), timeout)

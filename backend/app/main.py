@@ -18,7 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, control_seq, packages, reg, reg_rules, usb, wu
+from . import accounts, control_seq, drivers, packages, reg, reg_rules, usb, wu
 from .guards import RequestGuardMiddleware
 from .catalog_sync import sync_catalog_database
 from .database import BASE_DIR, SessionLocal, get_db, secure_data_dir
@@ -37,6 +37,7 @@ from .models import (
     UpdateCatalog,
     UpdateObservation,
     UpdateRule,
+    DriverPin,
     UsbAllow,
     UsbGrant,
     UsbRingPolicy,
@@ -313,6 +314,7 @@ def cleanup_old_records():
         wu.cleanup(db, now)
         reg.cleanup(db, now)
         usb.cleanup(db, now)
+        drivers.cleanup(db, now)
         db.commit()
     accounts.purge_expired_sessions()
     # 보관 기간이 지난 DB 백업도 함께 정리 (서버를 오래 재시작하지 않아도 기간을 넘기지 않도록)
@@ -568,6 +570,7 @@ app.include_router(packages.router)
 app.include_router(wu.router)
 app.include_router(reg.router)
 app.include_router(usb.router)
+app.include_router(drivers.router)
 
 
 # ==========================================
@@ -946,11 +949,17 @@ def agent_checkin(
 
     _store_endpoint_events(db, agent, req.endpoint_events[:300], now)
     usb.ingest(db, agent, req, now)  # v3.0 P3: USB 사용 요청 · 오프라인 코드 사용 · 장치 판정 요약
+    if req.drivers is not None:
+        drivers.ingest(db, agent, req.drivers, now)  # v3.0 P4: 드라이버 인벤토리 · 문제 장치
 
     for r in req.results:
         rtype = str(r.get("type"))
         ok = bool(r.get("ok"))
         out = str(r.get("out", ""))
+        if rtype == "drv_rollback":
+            drivers.on_result(db, agent, r, now)
+            log_event(db, agent.hostname, f"{'OK' if ok else 'FAIL'} [drv_rollback #{r.get('ref')}] {out[:200]}")
+            continue
         if rtype == "reg_query":
             reg.ingest_query_result(db, agent, r, now)  # 조회 결과는 값 표로 저장 (로그에는 요약만)
             log_event(db, agent.hostname, f"{'OK' if ok else 'FAIL'} [reg_query #{r.get('qid')}] "
@@ -1099,6 +1108,10 @@ def agent_checkin(
     # UpdateID 규칙 (에이전트 1.4+). 규칙이 없으면 해시를 이전과 같게 유지해 불필요한 재검색을 막는다
     urules_out = wu.rules_for(db, agent.ring)
     rules_hash = policy_hash(rules_out) if not urules_out else policy_hash([rules_out, urules_out])
+    # 드라이버 버전 고정(v3.0 P4): 고정이 있으면 해시에 포함 → 바뀌면 에이전트가 규칙을 다시 적용(드라이버 업데이트 숨김)
+    dpins_out = drivers.control_pins(db, agent)
+    if dpins_out:
+        rules_hash = policy_hash([rules_out, urules_out, sorted(p["hwid"].upper() for p in dpins_out)])
 
     usb_out = usb.control_for(db, agent, now)  # 그룹 정책·PC 예외·임시 허용·승인 목록 (1.5 이하는 이전 형식만)
     usb_mode = usb_out["mode"]
@@ -1112,6 +1125,7 @@ def agent_checkin(
         "policy": policy_out, "rules": rules_out, "rules_hash": rules_hash,
         "urules": urules_out, "mwin": wu.window_for(db, agent.ring),
         "usb": usb_out,
+        "dpins": dpins_out,
         "commands": commands_out,
         "security_log_mb": SERVER_CONFIG.get("security_log_mb", 128),
     }
@@ -1678,6 +1692,7 @@ CMD_LABEL = {
     "pkg_install": "프로그램 설치", "pkg_uninstall": "프로그램 삭제",
     "wu_install": "업데이트 설치 작업", "wu_cancel": "업데이트 작업 취소",
     "reg_query": "레지스트리 값 조회",
+    "drv_scan": "드라이버 인벤토리 수집", "drv_rollback": "드라이버 롤백",
 }
 
 
@@ -1916,6 +1931,7 @@ def delete_ring(ring_name: str, db: Session = Depends(get_db)):
     db.query(MaintWindow).filter(MaintWindow.ring == ring_name).delete()
     db.query(UsbRingPolicy).filter(UsbRingPolicy.ring == ring_name).delete()
     db.query(UsbAllow).filter(UsbAllow.scope == "ring", UsbAllow.target == ring_name).delete()
+    db.query(DriverPin).filter(DriverPin.scope == "ring", DriverPin.target == ring_name).delete()
     db.query(Policy).filter(Policy.ring == ring_name).delete()
 
     log_event(db, "console", f"배포 링 삭제 완료: {ring_name} (소속 PC → ring1 이동)")
@@ -1943,6 +1959,7 @@ def rename_ring(old_ring: str, payload: dict, db: Session = Depends(get_db)):
     db.query(UpdateRule).filter(UpdateRule.ring == old_ring).update({"ring": new_ring})
     db.query(MaintWindow).filter(MaintWindow.ring == old_ring).update({"ring": new_ring})
     usb.on_ring_renamed(db, old_ring, new_ring)
+    db.query(DriverPin).filter(DriverPin.scope == "ring", DriverPin.target == old_ring).update({"target": new_ring})
     log_event(db, "console", f"배포 그룹 이름 변경: {old_ring} → {new_ring}")
     db.commit()
     return {"ok": True}

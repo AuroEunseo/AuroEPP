@@ -402,6 +402,7 @@ export type MenuKey =
   | 'policy-rules'
   | 'device-usb-policy'
   | 'device-file-logs'
+  | 'drivers'
   | 'programs'
   | 'logs'
   | 'logs-filtered'

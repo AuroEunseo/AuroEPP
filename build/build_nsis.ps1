@@ -59,6 +59,7 @@ pyinstaller --noconfirm --onedir --clean `
     --hidden-import "usb_control" `
     --hidden-import "usb_code" `
     --hidden-import "user_pipe" `
+    --hidden-import "wmi_inv" `
     --hidden-import "win32pipe" `
     --hidden-import "win32file" `
     --hidden-import "win32com.client" `

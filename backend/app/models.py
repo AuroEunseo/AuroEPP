@@ -61,6 +61,10 @@ class Agent(Base):
     usb_ocode_key = Column(String(64), default="", server_default="")  # 오프라인 코드용 PC 비밀키 (hex)
     usb_state_json = Column(Text, default="", server_default="")  # 에이전트가 보고한 장치 판정 요약
     usb_state_ts = Column(Float, nullable=True)
+    # v3.0 P4 드라이버: 마지막 인벤토리 해시·수집 시각, 드라이버 저장소 목록(롤백 가능 판단)
+    drv_hash = Column(String(32), default="", server_default="")
+    drv_ts = Column(Float, nullable=True)
+    drv_store_json = Column(Text, default="", server_default="")
 
     commands = relationship("AgentCommand", back_populates="agent", cascade="all, delete-orphan")
     reg_changes = relationship("RegistryChange", back_populates="agent", cascade="all, delete-orphan")
@@ -122,7 +126,7 @@ class SoftwarePackage(Base):
     stored_name = Column(String(128), nullable=False)  # 서버 보관 파일명 (packages/ 아래)
     size = Column(Integer, default=0)
     sha256 = Column(String(64), nullable=False)
-    kind = Column(String(8), default="exe")  # msi | exe
+    kind = Column(String(8), default="exe")  # msi | exe | driver (INF zip, v3.0 P4)
     install_args = Column(String(512), default="")  # MSI: 추가 속성, EXE: 무인 설치 옵션
     uninstall_cmd = Column(String(1024), default="")  # 비우면 '프로그램 추가/제거' 정보로 자동 제거
     detect_name = Column(String(256), default="")  # 설치 여부 확인용 표시 이름(부분 일치)
@@ -476,3 +480,62 @@ class UsbOfflineCode(Base):
     issued_at = Column(Float, default=time.time)
     valid_until = Column(Float, nullable=True)
     used_at = Column(Float, nullable=True)
+
+
+# ============================================================ v3.0 P4 드라이버 관리
+class DriverInv(Base):
+    """PC별 장치·드라이버 인벤토리 (D1) + 문제 장치 코드 (D2). 에이전트 보고 시 PC 단위로 교체"""
+    __tablename__ = "driver_inv"
+
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), primary_key=True)
+    device_id = Column(String(400), primary_key=True)
+    name = Column(String(200), default="")
+    cls = Column(String(64), default="", index=True)
+    hwid = Column(String(300), default="", index=True)
+    mfr = Column(String(128), default="")
+    provider = Column(String(128), default="")
+    ver = Column(String(64), default="")
+    date = Column(String(16), default="")
+    inf = Column(String(64), default="")
+    signed = Column(Boolean, default=True)
+    signer = Column(String(128), default="")
+    inbox = Column(Boolean, default=False)
+    problem = Column(Integer, default=0, index=True)
+    problem_since = Column(Float, nullable=True)
+    updated_at = Column(Float, default=time.time)
+
+
+class DriverPin(Base):
+    """드라이버 버전 고정 (D4): 하드웨어 ID 단위, 범위 전체·그룹·PC. Windows 업데이트 덮어쓰기만 막는다"""
+    __tablename__ = "driver_pins"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    hwid = Column(String(300), nullable=False)
+    version = Column(String(64), default="")
+    name = Column(String(200), default="")
+    scope = Column(String(8), default="all")  # all | ring | pc
+    target = Column(String(64), default="")
+    note = Column(String(200), default="")
+    created_by = Column(String(64), default="")
+    created_at = Column(Float, default=time.time)
+
+
+class DriverAction(Base):
+    """드라이버 롤백 요청·결과 이력"""
+    __tablename__ = "driver_actions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), index=True)
+    hostname = Column(String(128), default="")
+    kind = Column(String(16), default="rollback")
+    device_id = Column(String(400), default="")
+    device_name = Column(String(200), default="")
+    from_ver = Column(String(64), default="")
+    to_ver = Column(String(64), default="")
+    from_inf = Column(String(64), default="")
+    state = Column(String(16), default="sent")  # sent | done | failed
+    msg = Column(String(256), default="")
+    pin_id = Column(Integer, nullable=True)
+    created_by = Column(String(64), default="")
+    created_at = Column(Float, default=time.time, index=True)
+    done_at = Column(Float, nullable=True)

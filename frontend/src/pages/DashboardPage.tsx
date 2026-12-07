@@ -16,9 +16,11 @@ export const DashboardPage: React.FC = () => {
   const pending = state.pending_agents || [];
   const isOnline = (a: Agent) => isAgentOnline(a, state.now);
   const [dev, setDev] = useState<any>(null);
+  const [drv, setDrv] = useState<any>(null); // v3.0 P4 드라이버 요약 (문제 장치)
   const [setupTodo, setSetupTodo] = useState<string[]>([]);
   useEffect(() => {
     apiFetch('/device-security/summary').then(setDev).catch(() => setDev(null));
+    apiFetch('/drivers/summary').then(setDrv).catch(() => setDrv(null));
   }, [lastRefreshed]);
   useEffect(() => {
     apiFetch<{ setup_incomplete?: string[] }>('/security/status')
@@ -156,6 +158,13 @@ export const DashboardPage: React.FC = () => {
               <span className="v" style={{ color: dev.day.blocked ? '#f43f5e' : 'var(--text-primary)' }}>{dev.day.blocked}건</span>
               <span className="s">7일 {dev.week.blocked}건</span>
             </div>
+            {drv && (
+              <div className="mini-stat" onClick={() => navigate('drivers')}>
+                <span className="l">문제 장치 (드라이버)</span>
+                <span className="v" style={{ color: drv.problems ? '#f43f5e' : 'var(--text-primary)' }}>{drv.problems}개</span>
+                <span className="s">{drv.problems ? `PC ${drv.problem_pcs}대 · ` : ''}고정 {drv.pins}건{drv.pin_drift ? ` · 고정과 다름 ${drv.pin_drift}` : ''}</span>
+              </div>
+            )}
             <div className="mini-stat" onClick={() => navigate('device-file-logs')}>
               <span className="l">파일 반출 (24시간)</span>
               <span className="v" style={{ color: dev.day.file_writes ? '#d97706' : 'var(--text-primary)' }}>{dev.day.file_writes}건</span>

@@ -128,6 +128,12 @@ def describe(u) -> dict:
     except Exception:  # noqa: BLE001
         drv = False
     uid = str(u.Identity.UpdateID)
+    dhwid = ""
+    if drv:
+        try:
+            dhwid = str(u.DriverHardwareID or "")  # IWindowsDriverUpdate (드라이버 버전 고정 판단, v3.0 P4)
+        except Exception:  # noqa: BLE001
+            dhwid = ""
     return {
         "id": uid,
         "kbs": ",".join(kb_ids),
@@ -140,12 +146,50 @@ def describe(u) -> dict:
         "sev": str(u.MsrcSeverity or ""),
         "cat": cats,
         "drv": drv,
+        "dhwid": dhwid[:300],
     }
 
 
 # ------------------------------------------------------------------ 규칙
+# 드라이버 버전 고정 (v3.0 P4): 고정한 하드웨어 ID 의 드라이버 업데이트는 다른 규칙과 관계없이 차단(숨김)
+_driver_pins: list[str] = []
+_unpinned: set[str] = set()  # 고정 해제된 하드웨어 ID → 다음 규칙 적용 때 숨김을 풀어 다시 설치할 수 있게
+
+
+def set_driver_pins(hwids: list[str]) -> None:
+    global _driver_pins
+    new = sorted({str(h).upper() for h in hwids or [] if h})
+    _unpinned.update(set(_driver_pins) - set(new))
+    _unpinned.difference_update(new)
+    _driver_pins = new
+
+
+def has_unpinned() -> bool:
+    return bool(_unpinned)
+
+
+def _was_unpinned(info: dict) -> bool:
+    if not info.get("drv") or not info.get("dhwid") or not _unpinned:
+        return False
+    import wmi_inv
+    return any(wmi_inv.hwid_match(p, info["dhwid"]) for p in _unpinned)
+
+
+def driver_pins() -> list[str]:
+    return list(_driver_pins)
+
+
+def pinned(info: dict) -> bool:
+    if not info.get("drv") or not info.get("dhwid") or not _driver_pins:
+        return False
+    import wmi_inv
+    return any(wmi_inv.hwid_match(p, info["dhwid"]) for p in _driver_pins)
+
+
 def rule_for(info: dict, uid_rules: dict, kb_rules: dict) -> str:
-    """UpdateID 규칙 → KB 규칙 순서로 동작(block/allow/install)을 찾는다"""
+    """드라이버 고정 → UpdateID 규칙 → KB 규칙 순서로 동작(block/allow/install)을 찾는다"""
+    if pinned(info):
+        return "block"
     act = uid_rules.get(info["id"].lower())
     if act:
         return act
@@ -191,7 +235,7 @@ def scan(history_max: int = 2000) -> dict:
 def apply_rules(rules: list[dict], urules: list[dict] | None = None) -> list[str]:
     """차단(숨김)·허용(숨김 해제)만 적용. 설치는 install() 로 따로 실행"""
     uid_rules, kb_rules = rule_maps(rules, urules or [])
-    if not uid_rules and not kb_rules:
+    if not uid_rules and not kb_rules and not _driver_pins and not _unpinned:
         return []
     session = _factories["session"]()
     _, ups = _search(session)
@@ -202,10 +246,14 @@ def apply_rules(rules: list[dict], urules: list[dict] | None = None) -> list[str
         label = info["kb"] or info["title"][:60]
         if act == "block" and not info["hid"]:
             u.IsHidden = True
-            out.append(f"숨김(차단) 완료: {label}")
+            out.append(f"숨김(차단) 완료: {label}" + (" — 드라이버 버전 고정" if pinned(info) else ""))
         elif act == "allow" and info["hid"]:
             u.IsHidden = False
             out.append(f"숨김 해제 완료: {label}")
+        elif info["hid"] and act != "block" and _was_unpinned(info):
+            u.IsHidden = False
+            out.append(f"숨김 해제 완료: {label} — 드라이버 버전 고정 해제")
+    _unpinned.clear()
     return out
 
 
@@ -227,7 +275,8 @@ def select_targets(infos: list[dict], uid_rules: dict, kb_rules: dict, *, instal
         if not hit:
             continue
         if act == "block":
-            skipped.append(_result(info, "skip", None, "", note="차단 규칙으로 제외"))
+            skipped.append(_result(info, "skip", None, "", note="드라이버 버전 고정으로 제외" if pinned(info)
+                                   else "차단 규칙으로 제외"))
             continue
         picked.append(i)
     found = {infos[i]["id"].lower() for i in picked} | {s["uid"].lower() for s in skipped}

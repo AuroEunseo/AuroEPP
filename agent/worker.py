@@ -27,6 +27,7 @@ import wua_com
 import wu_jobs
 import reg_engine
 import usb_control
+import wmi_inv
 import user_pipe
 from wua_engine import (
     NOWIN,
@@ -35,7 +36,7 @@ from wua_engine import (
     enforce_updates,
 )
 
-AGENT_VER = "1.6.0"  # electron-agent/package.json 의 version 과 맞춰 관리
+AGENT_VER = "1.7.0"  # electron-agent/package.json 의 version 과 맞춰 관리
 CHECKIN_INTERVAL = 20
 # Windows Update 검색은 무거운 작업(CPU·네트워크)이라 주기적으로 하지 않는다.
 # 검색 시점: ① 콘솔이 요청할 때(콘솔 첫 접속 시 자동 1회, [업데이트 다시 검색] 버튼, PC별 [즉시 스캔])
@@ -65,6 +66,9 @@ USB_DEVICE_AUDIT = 60         # 연결된 USB 디스크 변조·외부 차단 �
 USB_REQUEST_MINUTES = (60, 240, 480, 1440, 4320)  # 임직원이 고를 수 있는 사용 기간
 USB_PENDING_MAX = 3           # 처리 대기 요청 최대 개수 (PC당)
 USB_ALERT_REPEAT = 600        # 같은 변조 보고 최소 간격
+DRV_STATE_FILE = os.path.join(DATA_DIR, "drv_state.json")  # 드라이버 인벤토리 마지막 전송 해시·수집 시각 (v3.0 P4)
+DRV_SCAN_INTERVAL = 24 * 3600  # 드라이버 인벤토리 정기 수집 (하루 1회 + 요청 시 + 설치·롤백 후)
+DRV_FIRST_DELAY = 180         # 서비스 시작 직후 부하를 피해 첫 수집을 늦춘다
 
 # 트레이 '진행 중인 작업'에 보여줄 Windows 업데이트 작업 이름 (이력 조회는 표시하지 않음)
 WU_TASK_TITLE = {
@@ -143,6 +147,13 @@ class AgentWorker:
         self.usb_state_sent = ""
         self.usb_alerted: dict[str, float] = {}
         self.pending_usb_requests: list[dict] = self._load_usb_requests()
+        # 드라이버 인벤토리 (v3.0 P4): 마지막 수집 결과 · 서버로 보낼 인벤토리(해시가 바뀐 경우만)
+        self.drv_inv: dict | None = None
+        self.drv_pending: dict | None = None
+        self.drv_event = threading.Event()
+        self.drv_state = self._load_drv_state()
+        wua_com.set_driver_pins([p.get("hwid") for p in pkg_engine.load_control_state().get("dpins") or []
+                                 if isinstance(p, dict)])
         self.pending_report: dict | None = None
         self.cmd_results: list[dict] = []
         # SSE 푸시 수신 시 체크인 대기를 즉시 깨우기 위한 이벤트
@@ -245,12 +256,13 @@ class AgentWorker:
                 # 검색·정기 확인은 차단/허용만 다시 적용 (규칙 이후 새로 나타난 업데이트도 숨김)
                 if kind == "wu_job":
                     msgs = self._run_wu_job(task["job_id"], merged_rules, urules)
-                elif kind in ("rules", "install_all", "single_kb") and (merged_rules or urules or kind == "install_all"):
+                elif kind in ("rules", "install_all", "single_kb") and (merged_rules or urules or kind == "install_all"
+                                                                     or wua_com.driver_pins() or wua_com.has_unpinned()):
                     msgs = self._wu_enforce(merged_rules, urules, install_all=(kind == "install_all"))
                 elif kind in ("scan", "guard"):
                     guard_rules = [r for r in merged_rules if r["action"] in ("block", "allow")]
                     guard_urules = [r for r in urules if r.get("action") in ("block", "allow")]
-                    if any(r["action"] == "block" for r in guard_rules + guard_urules):
+                    if any(r["action"] == "block" for r in guard_rules + guard_urules) or wua_com.driver_pins():
                         msgs = self._wu_enforce(guard_rules, guard_urules, install_all=False)
                 if kind == "guard":
                     # 정기 확인은 숨김 처리한 것이 있을 때만 보고하고 검색 결과는 올리지 않는다
@@ -816,6 +828,75 @@ class AgentWorker:
             return {"ok": True, "message": message, "until": grant["until"]}
         return {"ok": False, "message": "지원하지 않는 요청입니다."}
 
+    # ------------------------------------------------------------------
+    # 드라이버 관리 (v3.0 P4): 인벤토리 · 문제 장치 · 롤백 · 버전 고정
+    # ------------------------------------------------------------------
+    def _load_drv_state(self) -> dict:
+        try:
+            with open(DRV_STATE_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_drv_state(self):
+        try:
+            tmp = DRV_STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.drv_state, f)
+            os.replace(tmp, DRV_STATE_FILE)
+        except OSError:
+            pass
+
+    def _drv_scan(self, reason: str) -> dict:
+        inv = wmi_inv.collect()
+        self.drv_inv = inv
+        self.drv_state["last_scan"] = time.time()
+        self._save_drv_state()
+        probs = sum(1 for d in inv["devices"] if d["problem"] and d["problem"] != wmi_inv.DISABLED_CODE)
+        if inv["hash"] != self.drv_state.get("sent_hash"):
+            with self.lock:
+                self.drv_pending = inv
+            self.wake_event.set()
+            log.info("드라이버 인벤토리 수집 (%s): 장치 %d · 저장소 %d · 문제 %d → 변경분 보고",
+                     reason, len(inv["devices"]), len(inv["store"]), probs)
+        else:
+            log.info("드라이버 인벤토리 수집 (%s): 변경 없음 (보고 생략)", reason)
+        return inv
+
+    def _drv_loop(self):
+        if sys.platform != "win32":
+            return
+        first = True
+        while not self.stop_event.is_set():
+            due = float(self.drv_state.get("last_scan") or 0) + DRV_SCAN_INTERVAL - time.time()
+            wait = max(DRV_FIRST_DELAY if first else 5, due) if self.drv_state.get("last_scan") or not first \
+                else DRV_FIRST_DELAY
+            first = False
+            fired = self.drv_event.wait(max(1.0, wait))
+            if self.stop_event.is_set():
+                break
+            self.drv_event.clear()
+            try:
+                self._drv_scan("요청" if fired else "정기")
+            except Exception:  # noqa: BLE001
+                log.exception("드라이버 인벤토리 수집 오류")
+
+    def _drv_rollback(self, payload: dict):
+        title = f"드라이버 롤백: {str(payload.get('name') or payload.get('device_id') or '')[:60]}"
+        tid = self.tasks.start("driver", title)
+        try:
+            inv = wmi_inv.collect()  # 서버가 본 상태와 지금 상태가 같은지 다시 확인한 뒤 실행
+            ok, msg = wmi_inv.rollback(payload, inv)
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, f"롤백 오류: {e}"[:250]
+        self.tasks.finish(tid, ok, msg)
+        log.info("드라이버 롤백 %s: %s", "완료" if ok else "실패", msg)
+        with self.lock:
+            self.cmd_results.append({"type": "drv_rollback", "ok": ok, "ref": payload.get("ref"), "out": msg[:250]})
+        self.drv_event.set()  # 결과를 인벤토리로 다시 확인
+        self.wake_event.set()
+
     def _apply_security_log_size(self, mb):
         """콘솔 설정의 보안 로그 최대 크기 적용 (작을 때만 늘림). 같은 실패는 한 번만 보고"""
         try:
@@ -1006,6 +1087,16 @@ class AgentWorker:
                 self._report_progress(did, "uninstalling", 0, "무인 삭제 실행 중")
                 code, note = pkg_engine.uninstall(body)
 
+            if body.get("kind") == "driver":
+                # 드라이버: 인벤토리를 다시 수집해 이 버전을 쓰는 장치가 있는지 확인 (v3.0 P4)
+                inv = self._drv_scan("드라이버 설치 후") if sys.platform == "win32" else {"devices": []}
+                n = sum(1 for d in inv["devices"] if d.get("ver") == body.get("version"))
+                check = f"이 버전을 쓰는 장치 {n}개 확인" if n else "이 버전을 쓰는 장치를 찾지 못함 (저장소에만 추가되었을 수 있음)"
+                msg = " · ".join(x for x in (note, check) if x)
+                self._report_progress(did, "success", 100, msg, code)
+                self.tasks.finish(tid, True, msg)
+                log.info("드라이버 설치 완료: %s (종료 코드 %s) %s", title, code, msg)
+                return
             # 설치 여부 확인: '프로그램 추가/제거' 목록에서 다시 찾아본다
             found = pkg_engine.find_installed(body.get("detect_name") or body["name"], include_system_profile=True)
             if action == "install" and found and found.get("scope") == "system_profile":
@@ -1089,6 +1180,10 @@ class AgentWorker:
             self._accept_pkg_command(ctype, cpayload)
         elif ctype == "report_history":
             self._enqueue_job("history_full")
+        elif ctype == "drv_scan":
+            self.drv_event.set()
+        elif ctype == "drv_rollback":
+            threading.Thread(target=self._drv_rollback, args=(cpayload,), daemon=True).start()
         elif ctype == "reg_rollback":
             # 정책이 관리하는 값이면 다음 정책 변경 전까지 재적용하지 않는다 (차이 점검이 롤백을 되돌리지 않도록)
             err, change = self.reg.restore(
@@ -1139,6 +1234,7 @@ class AgentWorker:
         threading.Thread(target=self._pkg_worker, daemon=True).start()
         threading.Thread(target=self._reg_guard_loop, name="AuroEPP-RegGuard", daemon=True).start()
         threading.Thread(target=self._usb_guard_loop, name="AuroEPP-UsbGuard", daemon=True).start()
+        threading.Thread(target=self._drv_loop, name="AuroEPP-DriverInv", daemon=True).start()
         user_pipe.serve(self.stop_event, self._pipe_handler)
         endpoint_telemetry.start_event_monitor(self.stop_event, self._queue_endpoint_events)
         if sys.platform == "win32":
@@ -1223,8 +1319,12 @@ class AgentWorker:
                     "board_serial": hw_specs.get("board_serial", ""),
                     "ack_supported": True,
                     "acks": ack_payload,
-                    "caps": ["wu_job", "urules", "mwin", "reg2", "usb2"],
+                    "caps": ["wu_job", "urules", "mwin", "reg2", "usb2", "drv"],
                 }
+                with self.lock:
+                    drv_payload = self.drv_pending
+                if drv_payload is not None:
+                    body["drivers"] = drv_payload
                 with self.lock:
                     usb_req_payload = list(self.pending_usb_requests)
                 usb_off_payload = self.usb.offline_unreported() if self.usb.active else []
@@ -1302,7 +1402,7 @@ class AgentWorker:
                                    rules_hash=ctl.get("rules_hash"), commands=ctl.get("commands") or [],
                                    usb_mode=(ctl.get("usb") or {}).get("mode"), _usb=ctl.get("usb") or {},
                                    _seclog=ctl.get("security_log_mb"), urules=ctl.get("urules") or [],
-                                   _mwin=ctl.get("mwin"))
+                                   _mwin=ctl.get("mwin"), _dpins=ctl.get("dpins"))
                         self._write_status(control_ok=True, control_error="")
 
                     # 전송 성공한 레지스트리 변경 기록은 대기 목록에서 제거
@@ -1335,12 +1435,26 @@ class AgentWorker:
                             self._save_usb_requests_locked()
                     if usb_off_payload:
                         self.usb.mark_reported({g["id"] for g in usb_off_payload})
+                    if drv_payload is not None:
+                        with self.lock:
+                            if self.drv_pending is drv_payload:
+                                self.drv_pending = None
+                        self.drv_state["sent_hash"] = drv_payload["hash"]
+                        self._save_drv_state()
                     if usb_state_payload is not None:
                         self.usb_state_sent = json.dumps(usb_state_payload, sort_keys=True)
 
                     if not res.get("_rejected"):
                         self.global_rules = res.get("rules", [])
                         self.global_urules = [r for r in res.get("urules", []) if isinstance(r, dict) and r.get("uid")]
+                        dpins = res.get("_dpins")
+                        if isinstance(dpins, list):
+                            dp = [p for p in dpins if isinstance(p, dict) and p.get("hwid")]
+                            if sorted({p["hwid"].upper() for p in dp}) != wua_com.driver_pins():
+                                wua_com.set_driver_pins([p["hwid"] for p in dp])
+                                pkg_engine.save_control_state(dpins=dp)  # 서버와 끊겨도 고정 유지
+                                # 고정이 바뀌면 서버 규칙 해시도 바뀌어 아래에서 규칙 적용 작업이 돈다 (새 고정 숨김·해제분 숨김 풀기)
+                                log.info("드라이버 버전 고정 %d건 반영 (Windows 업데이트 덮어쓰기 차단)", len(dp))
                         mwin = res.get("_mwin")
                         if isinstance(mwin, dict) and mwin != self.mwin:
                             self.mwin = mwin
@@ -1386,7 +1500,7 @@ class AgentWorker:
                         self._enqueue_job("rules")
                     if time.time() - self.last_guard > GUARD_INTERVAL:
                         self.last_guard = time.time()
-                        if any(r.get("action") == "block" for r in self.global_rules):
+                        if any(r.get("action") == "block" for r in self.global_rules) or wua_com.driver_pins():
                             self._enqueue_job("guard")
 
                     # Apply registry policy

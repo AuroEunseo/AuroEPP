@@ -15,6 +15,7 @@
 """
 import argparse
 import difflib
+import io
 import json
 import os
 import shutil
@@ -25,6 +26,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -184,6 +186,50 @@ def seed(srv_dir):
         ],
     }, headers=syn2)
     call("/api/usb/offline-codes", {"machine_id": "SYN-2", "mode": "allow", "minutes": 120, "reason": "합성 출장 현장 점검"}, t)
+    # v3.0 P4 합성 데이터 (SYN-2 = 에이전트 1.7.0): 드라이버 인벤토리 2회(두 번째에 문제 장치 발생), 저장소 이전 버전,
+    # 버전 고정 1건, 롤백 1건과 결과, 드라이버 zip 1개 등록 (합성 하드웨어 ID·버전, 실제 드라이버 아님)
+    gpu, nic = "PCI\\VEN_1AF4&DEV_1050&SUBSYS_00011AF4&REV_01", "PCI\\VEN_8086&DEV_15F3&SUBSYS_00008086&REV_03"
+
+    def dev(i, hwid, ver, inf, name, cls, provider, problem=0, inbox=False):
+        return {"id": i, "name": name, "cls": cls, "hwid": hwid, "mfr": "Synthetic", "provider": provider, "ver": ver,
+                "date": "2026-03-15", "inf": inf, "signed": True, "signer": "Synthetic Signer", "inbox": inbox,
+                "problem": problem}
+    store = [{"inf": "oem12.inf", "orig": "syn_disp.inf", "provider": "합성 그래픽스", "cls": "Display",
+              "ver": "31.0.15.2000", "date": "2026-03-15"},
+             {"inf": "oem7.inf", "orig": "syn_disp.inf", "provider": "합성 그래픽스", "cls": "Display",
+              "ver": "31.0.15.1000", "date": "2025-11-01"}]
+    devs = [dev("SYN-GPU-2", gpu, "31.0.15.2000", "oem12.inf", "합성 디스플레이 어댑터", "Display", "합성 그래픽스"),
+            dev("SYN-NIC-2", nic, "1.2.0.0", "oem3.inf", "합성 이더넷 어댑터", "Net", "합성 네트웍스"),
+            dev("SYN-ROOT-2", "ACPI\\PNP0A08", "10.0.26100.1", "machine.inf", "PCI Express 루트 컴플렉스", "System",
+                "Microsoft", inbox=True)]
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-02", "agent_ver": "1.7.0", "ack_supported": True,
+                                 "drivers": {"hash": "syn-d1", "devices": devs, "store": store}}, headers=syn2)
+    devs[1]["problem"] = 43
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-02", "agent_ver": "1.7.0", "ack_supported": True,
+                                 "drivers": {"hash": "syn-d2", "devices": devs, "store": store}}, headers=syn2)
+    call("/api/drivers/pins", {"hwid": "PCI\\VEN_8086&DEV_15F3", "version": "1.1.0.0", "name": "합성 이더넷 어댑터",
+                               "scope": "ring", "target": "ring1", "note": "합성 고정"}, t)
+    rb = call("/api/drivers/rollback", {"machine_id": "SYN-2", "device_id": "SYN-GPU-2", "pin_after": True}, t)
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-02", "agent_ver": "1.7.0", "ack_supported": True,
+                                 "results": [{"type": "drv_rollback", "ok": True, "ref": rb["action_id"],
+                                              "out": "31.0.15.2000 → 31.0.15.1000 (oem7.inf)"}]}, headers=syn2)
+    # 롤백 후 에이전트가 다시 수집해 보낸 인벤토리 (이전 버전으로 바뀌고 새 패키지는 저장소에서 빠짐)
+    devs[0].update(ver="31.0.15.1000", inf="oem7.inf", date="2025-11-01")
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-02", "agent_ver": "1.7.0", "ack_supported": True,
+                                 "drivers": {"hash": "syn-d3", "devices": devs, "store": store[1:]}}, headers=syn2)
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as z:
+        z.writestr("syn/syn_net.inf", "[Version]\nClass=Net\nProvider=%P%\nDriverVer=05/01/2026,1.3.0.0\n"
+                                      "[Strings]\nP=\"합성 네트웍스\"\n")
+        z.writestr("syn/syn_net.cat", b"AURORA-SMOKE-DUMMY-CATALOG")
+        z.writestr("syn/syn_net.sys", b"AURORA-SMOKE-DUMMY-SYS")
+    req = urllib.request.Request(BASE + "/api/packages/upload", data=zbuf.getvalue(),
+                                 headers={"X-Session-Token": t, "X-File-Name": "syn_net_1.3.0.0.zip",
+                                          "Content-Type": "application/octet-stream"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        dup = json.loads(r.read())
+    call("/api/packages", {"upload_id": dup["upload_id"], "name": "합성 이더넷 드라이버", "version": "1.3.0.0",
+                           "publisher": "합성 네트웍스"}, t)
     call("/api/auth/logout", {}, t)
     # 로그인 시 '콘솔 시작 검색'이 온라인 PC를 대상으로 하도록 마지막 통신 시각을 현재로
     c = sqlite3.connect(os.path.join(srv_dir, "aurora_enterprise.db"))

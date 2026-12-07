@@ -869,3 +869,13 @@ a.link:hover { text-decoration: underline; }
 .usb-code { font-size: 22px; font-weight: 800; letter-spacing: 2px; margin: 6px 0; color: var(--accent-text); }
 .usb-pc-section { margin: 4px 0 18px; }
 .usb-add-allow { margin-left: 8px; padding: 2px 8px; font-size: 11px; }
+
+/* ---------- v3.0 P4 드라이버 관리 ---------- */
+.drv-vers { display: flex; flex-wrap: wrap; gap: 4px; }
+.drv-ver { font-family: var(--font-mono, monospace); font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border-subtle); color: var(--text-secondary); }
+.drv-ver.top { border-color: var(--accent-primary); color: var(--accent-text); }
+.drv-ver b { font-weight: 700; }
+.drv-sub { padding: 6px 0 10px; }
+.drv-sub-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--text-secondary); margin-bottom: 8px; }
+.drv-upload { padding: 10px 12px; border: 1px dashed var(--border-focus); border-radius: 10px; background: var(--bg-subcard); }
+.drv-pc-section { margin: 4px 0 18px; }

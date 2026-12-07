@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, ChevronDown, ChevronRight, HardDrive, LayoutDashboard, Monitor, Package, Settings, Shield, Terminal } from 'lucide-react';
+import { Bell, ChevronDown, ChevronRight, Cpu, HardDrive, LayoutDashboard, Monitor, Package, Settings, Shield, Terminal } from 'lucide-react';
 import { useConsole } from '../context/ConsoleContext';
 import { THEMES } from '../constants/themes';
 import logoUrl from '../assets/ac1.png';
@@ -176,6 +176,16 @@ export const Sidebar: React.FC = () => {
             </button>
           </div>}
         </div>
+
+        <button
+          className={`nav-item ${activeMenu === 'drivers' ? 'active' : ''}`}
+          onClick={() => navigate('drivers')}
+        >
+          <span className="nav-item-left">
+            <Cpu size={16} />
+            <span>드라이버 관리</span>
+          </span>
+        </button>
 
         <button
           className={`nav-item ${activeMenu === 'programs' ? 'active' : ''}`}

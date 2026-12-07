@@ -44,7 +44,7 @@ from .settings import DEPLOY_KEEP_DAYS, PACKAGE_MAX_BYTES, SERVER_CONFIG
 PACKAGE_DIR = os.path.join(BASE_DIR, "packages")
 UPLOAD_DIR = os.path.join(PACKAGE_DIR, "_uploads")
 SIGNING_KEY_FILE = os.path.join(BASE_DIR, "signing.key")
-ALLOWED_EXT = {".msi": "msi", ".exe": "exe"}
+ALLOWED_EXT = {".msi": "msi", ".exe": "exe", ".zip": "driver"}  # zip = INF 드라이버 묶음 (v3.0 P4)
 ICON_DIR = os.path.join(PACKAGE_DIR, "icons")
 ICON_MAX_BYTES = 128 * 1024
 ICON_TYPES = {b"\x89PNG\r\n\x1a\n": ("png", "image/png"), b"\x00\x00\x01\x00": ("ico", "image/x-icon")}
@@ -139,7 +139,7 @@ async def upload_package_file(
     filename = _safe_filename(x_file_name)
     ext = os.path.splitext(filename)[1].lower()
     if ext not in ALLOWED_EXT:
-        raise HTTPException(status_code=400, detail="설치 파일은 .msi 또는 .exe 만 올릴 수 있습니다.")
+        raise HTTPException(status_code=400, detail="설치 파일은 .msi · .exe, 드라이버는 .zip(INF 묶음)만 올릴 수 있습니다.")
     length = int(request.headers.get("content-length") or 0)
     if length > PACKAGE_MAX_BYTES:
         raise HTTPException(status_code=413, detail=f"파일이 너무 큽니다 (최대 {PACKAGE_MAX_BYTES // 1024**3}GB).")
@@ -172,7 +172,15 @@ async def upload_package_file(
     kind = ALLOWED_EXT[ext]
     problem = filecheck.check_format(path, kind)
     sig_status, signer, av = "", "", ""
-    if not problem:
+    drv = None
+    if not problem and kind == "driver":
+        # 드라이버: INF 정보 + 모든 카탈로그(.cat) 서명. 서명이 없거나 손상된 묶음은 설정과 관계없이 거부 (DRV-1)
+        drv = await run_in_threadpool(filecheck.driver_meta, path)
+        sig_status, signer = drv["sig_status"], drv["sig_signer"]
+        if sig_status in ("unsigned", "invalid"):
+            problem = (f"카탈로그(.cat) 서명이 {filecheck.SIG_LABEL.get(sig_status)} 상태라 등록하지 않습니다 — "
+                       "서명된 드라이버만 배포할 수 있습니다.")
+    elif not problem:
         sig_status, signer = await run_in_threadpool(filecheck.check_signature, path)
         if SERVER_CONFIG.get("require_signed_packages") and sig_status != "valid":
             problem = (f"코드 서명이 유효한 설치 파일만 등록할 수 있습니다 (현재: {filecheck.SIG_LABEL.get(sig_status)}). "
@@ -199,12 +207,12 @@ async def upload_package_file(
         _main().log_event_safe("console", f"설치 파일 업로드 거부: {filename} — {problem}")
         raise HTTPException(status_code=400, detail=problem)
     info = {"path": path, "filename": filename, "size": size, "sha256": h.hexdigest(), "kind": kind,
-            "created": time.time(), "sig_status": sig_status, "sig_signer": signer, "av_status": av}
+            "created": time.time(), "sig_status": sig_status, "sig_signer": signer, "av_status": av, "drv": drv}
     with _upload_lock:
         _uploads[uid] = info
     return {"upload_id": uid, "filename": filename, "size": size, "sha256": info["sha256"], "kind": info["kind"],
             "sig_status": sig_status, "sig_label": filecheck.SIG_LABEL.get(sig_status, ""), "sig_signer": signer,
-            "av_status": av}
+            "av_status": av, "drv": drv}
 
 
 # ==========================================================
@@ -279,10 +287,24 @@ ADMIN_DEPS = [Depends(verify_admin), Depends(require_ready)]
 
 
 @router.get("/api/packages", dependencies=ADMIN_DEPS)
-def list_packages(db: Session = Depends(get_db)):
+def list_packages(kind: str = "", db: Session = Depends(get_db)):
+    """프로그램 목록. 드라이버(INF) 묶음은 kind=driver 일 때만 (드라이버 관리 화면)"""
     agents = db.query(Agent).filter(Agent.status == "active").all()
-    pkgs = db.query(SoftwarePackage).order_by(SoftwarePackage.name, SoftwarePackage.id.desc()).all()
-    return {"packages": [_serialize_pkg(p, agents) for p in pkgs], "signing_key": public_key_b64()[:12]}
+    q = db.query(SoftwarePackage)
+    q = q.filter(SoftwarePackage.kind == "driver") if kind == "driver" else q.filter(SoftwarePackage.kind != "driver")
+    pkgs = q.order_by(SoftwarePackage.name, SoftwarePackage.id.desc()).all()
+    out = []
+    for p in pkgs:
+        d = _serialize_pkg(p, agents)
+        if p.kind == "driver":
+            d["installed_count"] = len(_drivers().installed_versions(db, p))
+        out.append(d)
+    return {"packages": out, "signing_key": public_key_b64()[:12]}
+
+
+def _drivers():
+    from . import drivers
+    return drivers
 
 
 def _validate_meta(req) -> None:
@@ -319,12 +341,13 @@ def create_package(req: PackageCreateRequest, db: Session = Depends(get_db),
         filename=up["filename"], stored_name=stored, size=up["size"], sha256=up["sha256"], kind=up["kind"],
         install_args=req.install_args.strip()[:512], uninstall_cmd=req.uninstall_cmd.strip()[:1024],
         detect_name=(req.detect_name.strip() or req.name.strip())[:256], timeout_min=int(req.timeout_min),
-        notes=req.notes[:2000], description=req.description.strip()[:500], self_service=bool(req.self_service),
+        notes=req.notes[:2000], description=req.description.strip()[:500], self_service=bool(req.self_service) and up["kind"] != "driver",
         self_approval=bool(req.self_approval), created_by=actor["username"], created_at=now, updated_at=now,
         sig_status=up.get("sig_status", ""), sig_signer=up.get("sig_signer", ""), av_status=up.get("av_status", ""),
     )
     db.add(p)
-    _main().log_event(db, "console", f"프로그램 등록: {p.name} {p.version} ({p.filename}, {p.size:,} bytes) by {actor['username']}")
+    what = "드라이버 등록" if p.kind == "driver" else "프로그램 등록"
+    _main().log_event(db, "console", f"{what}: {p.name} {p.version} ({p.filename}, {p.size:,} bytes) by {actor['username']}")
     db.commit()
     return {"ok": True, "id": p.id}
 
@@ -343,7 +366,7 @@ def update_package(pid: int, req: PackageUpdateRequest, db: Session = Depends(ge
     p.timeout_min = int(req.timeout_min)
     p.notes = req.notes[:2000]
     p.description = req.description.strip()[:500]
-    p.self_service = bool(req.self_service)
+    p.self_service = bool(req.self_service) and p.kind != "driver"  # 드라이버는 설치 센터에 공개하지 않음
     p.self_approval = bool(req.self_approval)
     p.updated_at = time.time()
     _main().log_event(db, "console", f"프로그램 정보 수정: {p.name} {p.version} by {actor['username']}")
@@ -380,8 +403,12 @@ def package_status(pid: int, db: Session = Depends(get_db)):
     p = _get_pkg(db, pid)
     latest = _latest_deployments(p)
     rows = []
+    drv_map = _drivers().installed_versions(db, p) if p.kind == "driver" else None
     for a in db.query(Agent).filter(Agent.status == "active").order_by(Agent.hostname).all():
-        installed, ver = detect(p, _software(a))
+        if drv_map is not None:  # 드라이버: 이 버전을 쓰는 장치가 인벤토리에 있는지
+            installed, ver = a.machine_id in drv_map, drv_map.get(a.machine_id, "")
+        else:
+            installed, ver = detect(p, _software(a))
         dep = latest.get(a.machine_id)
         rows.append({
             "machine_id": a.machine_id, "hostname": a.hostname, "ip": a.ip, "ring": a.ring,
@@ -419,6 +446,11 @@ def deploy_package(pid: int, req: DeployRequest, db: Session = Depends(get_db),
     if req.action not in ("install", "uninstall"):
         raise HTTPException(status_code=400, detail="지원하지 않는 작업입니다.")
     p = _get_pkg(db, pid)
+    if p.kind == "driver":
+        # 드라이버 배포는 관리자만 (계획서 10장), 삭제 대신 롤백
+        m._need_admin(actor, "드라이버 배포")
+        if req.action != "install":
+            raise HTTPException(status_code=400, detail="드라이버는 삭제 대신 [드라이버 관리 › 롤백]을 사용합니다.")
     if not _file_ok(p):
         raise HTTPException(status_code=410, detail="서버에 설치 파일이 없습니다. 다시 업로드하세요.")
     sent, queued, skipped, notify_ids = [], [], [], []
@@ -426,6 +458,9 @@ def deploy_package(pid: int, req: DeployRequest, db: Session = Depends(get_db),
     for mid in req.machine_ids:
         a = db.query(Agent).filter(Agent.machine_id == mid, Agent.status == "active").first()
         if not a:
+            continue
+        if p.kind == "driver" and not _drivers().supports_drv(a):
+            skipped.append(f"{a.hostname}(에이전트 1.7 미만)")  # 구버전은 드라이버 묶음을 설치하지 못함
             continue
         busy = (
             db.query(PackageDeployment)
@@ -629,7 +664,8 @@ def _ver_tuple(v: str) -> tuple:
 
 
 def _self_pkg(db: Session, pid: int) -> SoftwarePackage:
-    p = db.query(SoftwarePackage).filter(SoftwarePackage.id == pid, SoftwarePackage.self_service.is_(True)).first()
+    p = db.query(SoftwarePackage).filter(SoftwarePackage.id == pid, SoftwarePackage.self_service.is_(True),
+                                         SoftwarePackage.kind != "driver").first()
     if not p:
         raise HTTPException(status_code=404, detail="설치 센터에 공개되지 않은 프로그램입니다.")
     return p
@@ -644,7 +680,7 @@ def agent_catalog(agent: Agent = Depends(verify_agent), db: Session = Depends(ge
     items = []
     pkgs = (
         db.query(SoftwarePackage)
-        .filter(SoftwarePackage.self_service.is_(True))
+        .filter(SoftwarePackage.self_service.is_(True), SoftwarePackage.kind != "driver")
         .order_by(SoftwarePackage.name, SoftwarePackage.id.desc())
         .all()
     )

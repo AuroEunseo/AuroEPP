@@ -93,6 +93,8 @@ class CheckinRequest(BaseModel):
     usb_requests: List[Dict[str, Any]] = Field(default_factory=list, max_length=20)
     usb_offline: List[Dict[str, Any]] = Field(default_factory=list, max_length=50)
     usb_state: Optional[Dict[str, Any]] = None
+    # v3.0 P4: 드라이버 인벤토리 (해시가 바뀐 경우만 보냄)
+    drivers: Optional[Dict[str, Any]] = None
 
 
 class LoginRequest(BaseModel):
