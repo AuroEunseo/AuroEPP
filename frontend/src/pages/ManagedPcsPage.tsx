@@ -6,6 +6,7 @@ import { Agent } from '../types';
 import { modeClass, modeLabel } from '../utils/deviceSecurity';
 import { formatLastSeen } from '../utils/format';
 import { isAgentOnline, isPolicyApplied } from '../utils/agent';
+import { WuJobBadge } from '../components/updates/WuJobBadge';
 
 type SortField = 'hostname' | 'os_name' | 'last_seen' | 'ring' | 'pend';
 
@@ -315,7 +316,14 @@ export const ManagedPcsPage: React.FC = () => {
                       {modeLabel(a.usb_mode || (a.usb_storage_blocked ? 'block' : 'allow'))}
                     </span>
                   </td>
-                  <td className="mono" style={{ fontWeight: 700 }}>{a.pend.length}건</td>
+                  <td className="mono" style={{ fontWeight: 700 }}>
+                    {a.pend.length}건
+                    {a.wu_job && !['done', 'cancelled'].includes(a.wu_job.state) && (
+                      <div style={{ marginTop: 4, fontFamily: 'inherit', fontWeight: 400 }}>
+                        <WuJobBadge job={a.wu_job} compact />
+                      </div>
+                    )}
+                  </td>
                   <td>
                     {a.reboot_required ? (
                       <span className="badge badge-danger">필요</span>

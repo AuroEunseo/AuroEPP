@@ -23,6 +23,8 @@ import pkg_engine
 import transport
 import endpoint_telemetry
 import dlp_audit
+import wua_com
+import wu_jobs
 from wua_engine import (
     NOWIN,
     apply_registry_item,
@@ -32,7 +34,7 @@ from wua_engine import (
     enforce_updates,
 )
 
-AGENT_VER = "1.3.0"  # electron-agent/package.json 의 version 과 맞춰 관리
+AGENT_VER = "1.4.0"  # electron-agent/package.json 의 version 과 맞춰 관리
 CHECKIN_INTERVAL = 20
 # Windows Update 검색은 무거운 작업(CPU·네트워크)이라 주기적으로 하지 않는다.
 # 검색 시점: ① 콘솔이 요청할 때(콘솔 첫 접속 시 자동 1회, [업데이트 다시 검색] 버튼, PC별 [즉시 스캔])
@@ -51,6 +53,8 @@ GUARD_INTERVAL = 6 * 3600   # KB 차단 규칙 재확인 주기 (새로 나타�
 POLICY_RETRY_SEC = 600       # 레지스트리 정책 적용 실패 시 재시도 간격
 FILE_AUDIT_INTERVAL = 15     # 파일 반출 기록 수집 주기
 REG_HISTORY_KEEP = 200
+WU_JOBS_FILE = os.path.join(DATA_DIR, "wu_jobs.json")  # Windows 업데이트 설치 작업 (재부팅 후 이어서 보고)
+WU_PROGRESS_PUSH_SEC = 5      # 설치 진행률을 서버에 알리는 최소 간격
 
 # 트레이 '진행 중인 작업'에 보여줄 Windows 업데이트 작업 이름 (이력 조회는 표시하지 않음)
 WU_TASK_TITLE = {
@@ -61,6 +65,23 @@ WU_TASK_TITLE = {
 }
 
 log = get_logger()
+
+
+def active_user_session() -> bool:
+    """로그인해 화면을 쓰는 사용자가 있는지. 판단할 수 없으면 True (즉시 재부팅을 막는 쪽으로)"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import win32ts
+
+        h = win32ts.WTS_CURRENT_SERVER_HANDLE
+        for sess in win32ts.WTSEnumerateSessions(h):
+            if sess.get("State") == win32ts.WTSActive and \
+                    win32ts.WTSQuerySessionInformation(h, sess["SessionId"], win32ts.WTSUserName):
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def get_boot_ts() -> float | None:
@@ -101,6 +122,10 @@ class AgentWorker:
         self.lock = threading.Lock()
         self.busy = threading.Event()
         self.global_rules: list[dict] = []
+        self.global_urules: list[dict] = []  # UpdateID 규칙 (서버 1.4 이상, KB 번호 없는 업데이트용)
+        self.wu_store = wu_jobs.WuJobStore(WU_JOBS_FILE)
+        self.mwin: dict = pkg_engine.load_control_state().get("mwin") or {}  # 유지보수 시간대 (서명 확인된 값)
+        self.reboot_scheduled: set[int] = set()
         self.pending_report: dict | None = None
         self.cmd_results: list[dict] = []
         # SSE 푸시 수신 시 체크인 대기를 즉시 깨우기 위한 이벤트
@@ -193,19 +218,23 @@ class AgentWorker:
             try:
                 msgs = []
                 # Merge global rules + one-time command rules
-                merged_map = {r["kb"]: r["action"] for r in self.global_rules}
+                merged_map = {r["kb"]: r["action"] for r in self.global_rules if r.get("kb")}
                 for r in extra_rules:
                     merged_map[r["kb"]] = r["action"]
                 merged_rules = [{"kb": k, "action": v} for k, v in merged_map.items()]
+                urules = list(self.global_urules)
 
                 # 규칙 적용: 규칙 변경·설치 명령은 전체 규칙(설치 포함),
                 # 검색·정기 확인은 차단/허용만 다시 적용 (규칙 이후 새로 나타난 업데이트도 숨김)
-                if kind in ("rules", "install_all", "single_kb") and (merged_rules or kind == "install_all"):
-                    msgs = enforce_updates(merged_rules, install_all=(kind == "install_all"))
+                if kind == "wu_job":
+                    msgs = self._run_wu_job(task["job_id"], merged_rules, urules)
+                elif kind in ("rules", "install_all", "single_kb") and (merged_rules or urules or kind == "install_all"):
+                    msgs = self._wu_enforce(merged_rules, urules, install_all=(kind == "install_all"))
                 elif kind in ("scan", "guard"):
                     guard_rules = [r for r in merged_rules if r["action"] in ("block", "allow")]
-                    if any(r["action"] == "block" for r in guard_rules):
-                        msgs = enforce_updates(guard_rules, install_all=False)
+                    guard_urules = [r for r in urules if r.get("action") in ("block", "allow")]
+                    if any(r["action"] == "block" for r in guard_rules + guard_urules):
+                        msgs = self._wu_enforce(guard_rules, guard_urules, install_all=False)
                 if kind == "guard":
                     # 정기 확인은 숨김 처리한 것이 있을 때만 보고하고 검색 결과는 올리지 않는다
                     msgs = [m for m in msgs if m]
@@ -215,7 +244,7 @@ class AgentWorker:
                                 self.cmd_results.append({"type": "update", "ok": True, "out": f"[정기 차단 확인] {m}"})
                     continue
 
-                scan_data = scan_updates()
+                scan_data = self._wu_scan()
                 all_hist = scan_data.get("hist", [])
                 cutoff = time.time() - 90 * 86400
                 all_hist = [h for h in all_hist if _within_90_days(h, cutoff)]
@@ -316,6 +345,118 @@ class AgentWorker:
         # 단순 검색은 이미 작업 중이거나 대기 중이면 생략 (작업 끝에 어차피 검색 결과를 보고함)
         if kind != "scan" or (not self.busy.is_set() and self.job_queue.empty()):
             self.job_queue.put({"kind": kind, "rules": rules or []})
+
+    # ------------------------------------------------------------------
+    # Windows 업데이트 (v3.0 P1): WUA COM 직접 호출 + 설치 작업 대기열 + 유지보수 시간대
+    # ------------------------------------------------------------------
+    def _wu_scan(self) -> dict:
+        """COM 으로 검색하고, COM 을 쓸 수 없거나 실패하면 이전 PowerShell 방식으로 검색"""
+        if wua_com.available():
+            try:
+                with wua_com.com_thread():
+                    return wua_com.scan()
+            except Exception as e:  # noqa: BLE001
+                log.warning("WUA COM 검색 실패 → PowerShell 방식으로 재시도: %s", e)
+        return scan_updates()
+
+    def _wu_enforce(self, rules: list[dict], urules: list[dict], install_all: bool) -> list[str]:
+        """차단·허용 적용 + ('install' 규칙 또는 일괄 설치 명령이면) 설치. 업데이트별 실패는 메시지로 남긴다"""
+        if not wua_com.available():
+            return enforce_updates(rules, install_all=install_all)  # UpdateID 규칙은 COM 에서만 지원
+        with wua_com.com_thread():
+            msgs = wua_com.apply_rules(rules, urules)
+            if install_all or any(r.get("action") == "install" for r in rules + urules):
+                res = wua_com.install(rules=rules, urules=urules, install_all=install_all, rule_installs=True)
+                msgs.append(res["summary"])
+                for r in res["results"]:
+                    if r["phase"] in ("download", "install") and r["rc"] not in wua_com.OK_CODES:
+                        msgs.append(f"실패: {r['kb'] or r['title'][:40]} ({r['phase']}, 결과 {r['rc']}, {r['hr'] or '-'})")
+        return msgs
+
+    def _run_wu_job(self, job_id: int, rules: list[dict], urules: list[dict]) -> list[str]:
+        """서버가 만든 설치 작업 1건 실행 → 진행률·업데이트별 결과를 작업 대기열에 기록 (다음 체크인 때 보고)"""
+        job = self.wu_store.get(job_id)
+        if not job or job["state"] not in wu_jobs.WAITING:
+            return []
+        tid = self.tasks.start("update", "Windows 업데이트 설치", ref=f"wu{job_id}")
+        self.wu_store.update(job_id, state="downloading", progress=0, detail="설치 준비",
+                             attempts=int(job.get("attempts", 0)) + 1)
+        self.wake_event.set()
+        last_push = [0.0]
+
+        def on_progress(pct: int, text: str):
+            installing = pct >= 60
+            self.tasks.update(tid, status="설치 중" if installing else "다운로드 중", progress=pct, detail=text)
+            self.wu_store.update(job_id, state="installing" if installing else "downloading",
+                                 progress=pct, detail=text)
+            if time.time() - last_push[0] >= WU_PROGRESS_PUSH_SEC:
+                last_push[0] = time.time()
+                self.wake_event.set()  # 진행률을 다음 체크인 주기(20초)까지 기다리지 않고 보고
+
+        try:
+            if not wua_com.available():
+                raise RuntimeError("이 PC에서 Windows 업데이트 COM 을 사용할 수 없습니다 (pywin32 설치 상태 확인 필요)")
+            with wua_com.com_thread():
+                res = wua_com.install(rules=rules, urules=urules, install_all=bool(job.get("all")),
+                                      uids=job.get("uids") or [], on_progress=on_progress,
+                                      should_cancel=lambda: job_id in self.wu_store.cancel_requested)
+            tried = [r for r in res["results"] if r["phase"] in ("download", "install")]
+            fails = [r for r in tried if r["rc"] not in wua_com.OK_CODES]
+            if res["reboot"]:
+                state = "reboot"
+            elif fails:
+                state = "partial" if len(fails) < len(tried) else "failed"
+            else:
+                state = "done"
+            self.wu_store.update(job_id, state=state, progress=100, detail=res["summary"], results=res["results"],
+                                 reboot=res["reboot"], reboot_mark=time.time() if res["reboot"] else None)
+            self.tasks.finish(tid, not fails, res["summary"] + (" — 재부팅하면 설치가 마무리됩니다." if res["reboot"] else ""))
+            log.info("업데이트 설치 작업 #%s → %s (%s)", job_id, state, res["summary"])
+            return []
+        except wua_com.Cancelled as e:
+            self.wu_store.update(job_id, state="cancelled", detail=str(e))
+            self.tasks.finish(tid, False, str(e))
+            return []
+        except Exception as e:  # noqa: BLE001
+            self.wu_store.update(job_id, state="failed", detail=f"에이전트 오류: {e}"[:250])
+            self.tasks.finish(tid, False, str(e)[:200])
+            log.exception("업데이트 설치 작업 #%s 오류", job_id)
+            return []
+        finally:
+            self.wu_store.cancel_requested.discard(job_id)
+            self.wake_event.set()
+
+    def _wu_tick(self):
+        """체크인 주기마다: 시간대 안이면 대기 작업 실행, 재부팅 대기 작업은 설정에 따라 재부팅 예약"""
+        window_open = wu_jobs.in_window(self.mwin)
+        if not self.busy.is_set() and self.job_queue.empty() and not self.wu_store.has_active():
+            nxt = wu_jobs.next_start(self.mwin)
+            job = self.wu_store.next_runnable(
+                window_open, "유지보수 시간대 대기" + (f" (다음 시작 {nxt:%m/%d %H:%M})" if nxt else ""))
+            if job:
+                self.job_queue.put({"kind": "wu_job", "job_id": job["id"], "rules": []})
+        w = wu_jobs.normalize_window(self.mwin)
+        if sys.platform != "win32" or not (w["auto_reboot"] and w["enabled"] and window_open):
+            return
+        waiting = [j for j in self.wu_store.reboot_jobs() if j["id"] not in self.reboot_scheduled]
+        if not waiting or not is_reboot_pending():
+            return
+        user = active_user_session()
+        delay = max(60, w["grace_min"] * 60) if user else 60
+        try:
+            subprocess.run(["shutdown", "/r", "/t", str(delay), "/c",
+                            f"AURORA: Windows 업데이트를 마무리하려고 {delay // 60}분 뒤 다시 시작합니다. 작업을 저장하세요."],
+                           creationflags=NOWIN, check=True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("업데이트 후 재부팅 예약 실패: %s", e)
+            return
+        at = time.strftime("%H:%M", time.localtime(time.time() + delay))
+        for j in waiting:
+            self.reboot_scheduled.add(j["id"])
+            self.wu_store.update(j["id"], detail=f"{j.get('detail', '')} · {at} 재부팅 예약")
+        tid = self.tasks.start("update", "업데이트 마무리를 위한 재부팅 예약")
+        self.tasks.finish(tid, True, f"{at}에 PC가 다시 시작됩니다. 작업 중인 파일을 저장하세요.")
+        self.wake_event.set()
 
     # ------------------------------------------------------------------
     # 실시간 푸시(SSE) 연동
@@ -676,6 +817,17 @@ class AgentWorker:
             self._enqueue_job("single_kb", [{"kb": kb, "action": "block"}])
         elif ctype == "unhide_kb" and kb:
             self._enqueue_job("single_kb", [{"kb": kb, "action": "allow"}])
+        elif ctype == "wu_install":
+            jid = cpayload.get("job_id")
+            if isinstance(jid, int) and self.wu_store.add(jid, cpayload.get("uids") or [], bool(cpayload.get("all"))):
+                log.info("업데이트 설치 작업 #%s 접수 (%s)", jid,
+                         "대기 전체" if cpayload.get("all") else f"{len(cpayload.get('uids') or [])}건 지정")
+                self.wake_event.set()
+        elif ctype == "wu_cancel":
+            jid = cpayload.get("job_id")
+            if isinstance(jid, int):
+                r = self.wu_store.cancel(jid)
+                log.info("업데이트 설치 작업 #%s 취소 요청 → %s", jid, r)
         elif ctype in ("pkg_install", "pkg_uninstall"):
             self._accept_pkg_command(ctype, cpayload)
         elif ctype == "report_history":
@@ -724,6 +876,10 @@ class AgentWorker:
         if sys.platform == "win32":
             threading.Thread(target=self._file_audit_loop, name="AuroEPP-FileAudit", daemon=True).start()
         self._restore_storage_on_start()
+        resumed = self.wu_store.resume_after_start(get_boot_ts())
+        if resumed:
+            log.info("재부팅 전 업데이트 설치 작업 %s 마무리 → 결과 보고 예정", resumed)
+            self._enqueue_job("scan")  # 재부팅 후 실제 설치 상태를 다시 검색해 보고
         hw_specs = self.get_hardware_specs()
         log.info("에이전트 시작 (버전 %s, 서버 %s, 부팅 시각 %s)", AGENT_VER, load_server_url(),
                  time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(get_boot_ts() or 0)))
@@ -763,6 +919,7 @@ class AgentWorker:
                     reg_payload = list(self.pending_reg_changes)
                     endpoint_payload = list(self.pending_endpoint_events)[:200]
                     ack_payload = list(dict.fromkeys(self.pending_acks))
+                wu_payload = self.wu_store.unsent()
 
                 self._flush_progress()
                 software_payload = None
@@ -798,7 +955,10 @@ class AgentWorker:
                     "board_serial": hw_specs.get("board_serial", ""),
                     "ack_supported": True,
                     "acks": ack_payload,
+                    "caps": ["wu_job", "urules", "mwin"],
                 }
+                if wu_payload:
+                    body["wu_jobs"] = wu_payload
                 if report_payload:
                     body["updates"] = report_payload["updates"]
                     body["history"] = report_payload["history"]
@@ -848,13 +1008,14 @@ class AgentWorker:
                                 self.cmd_results.append({"type": "control_signature", "ok": False, "out": str(e)[:250]})
                             self.wake_event.set()
                         self._write_status(control_ok=False, control_error=str(e)[:200])
-                        res = {"commands": [], "policy": {}, "rules": self.global_rules,
+                        res = {"commands": [], "policy": {}, "rules": self.global_rules, "urules": self.global_urules,
                                "rules_hash": seen_rules_hash, "_rejected": True}
                     if ctl is not None:
                         res = dict(res, policy=ctl.get("policy") or {}, rules=ctl.get("rules") or [],
                                    rules_hash=ctl.get("rules_hash"), commands=ctl.get("commands") or [],
                                    usb_mode=(ctl.get("usb") or {}).get("mode"), _usb=ctl.get("usb") or {},
-                                   _seclog=ctl.get("security_log_mb"))
+                                   _seclog=ctl.get("security_log_mb"), urules=ctl.get("urules") or [],
+                                   _mwin=ctl.get("mwin"))
                         self._write_status(control_ok=True, control_error="")
 
                     # 전송 성공한 레지스트리 변경 기록은 대기 목록에서 제거
@@ -876,9 +1037,17 @@ class AgentWorker:
                     if ack_payload:
                         with self.lock:
                             self.pending_acks = [c for c in self.pending_acks if c not in set(ack_payload)]
+                    if wu_payload:
+                        self.wu_store.mark_sent(wu_payload)
 
                     if not res.get("_rejected"):
                         self.global_rules = res.get("rules", [])
+                        self.global_urules = [r for r in res.get("urules", []) if isinstance(r, dict) and r.get("uid")]
+                        mwin = res.get("_mwin")
+                        if isinstance(mwin, dict) and mwin != self.mwin:
+                            self.mwin = mwin
+                            pkg_engine.save_control_state(mwin=mwin)  # 서버와 연결이 끊겨도 같은 시간대를 지킴
+                            log.info("유지보수 시간대 갱신: %s", wu_jobs.normalize_window(mwin))
                         # 저장장치 정책 (허용 / 읽기 전용 / 차단) — 이전 서버는 차단 여부만 보냄
                         desired_mode = res.get("usb_mode") or ("block" if res.get("usb_storage_blocked") else "allow")
                         usb = res.get("_usb") or {}
@@ -961,6 +1130,12 @@ class AgentWorker:
                     fail_count += 1
                     if fail_count in (1, 3) or fail_count % 30 == 0:
                         log.warning("체크인 실패: %s (%d회째)", e, fail_count)
+
+                # 설치 작업 대기열: 서버 연결과 무관하게 시간대가 열리면 실행 (작업은 서명된 명령으로만 들어옴)
+                try:
+                    self._wu_tick()
+                except Exception:  # noqa: BLE001
+                    log.exception("업데이트 작업 확인 오류")
 
                 # 연결 실패 시에는 짧게(3→6→12초) 재시도해 부팅·네트워크 복구 직후 빠르게 재연결
                 self._wait(min(3 * (2 ** (fail_count - 1)), CHECKIN_INTERVAL) if fail_count else CHECKIN_INTERVAL)

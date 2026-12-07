@@ -253,3 +253,83 @@ class UpdateCatalog(Base):
     release_date = Column(String, default="")
     source = Column(String, default="agent")  # 'microsoft' | 'agent'
     updated_at = Column(Float, default=0.0)
+
+
+# ==========================================================
+# v3.0 P1: Windows 업데이트 수집·설치 (UpdateID 기준)
+# ==========================================================
+class WuUpdate(Base):
+    """에이전트가 보고한 Windows 업데이트 메타데이터 (UpdateID 기준, KB 번호 없는 드라이버 포함)"""
+    __tablename__ = "wu_updates"
+
+    update_id = Column(String(64), primary_key=True)
+    kb = Column(String(32), default="", index=True)
+    title = Column(String(512), default="")
+    kind = Column(String(16), default="software")  # software | driver
+    category = Column(String(256), default="")
+    severity = Column(String(32), default="")
+    size = Column(Float, default=0)
+    reboot = Column(Boolean, default=False)
+    first_seen = Column(Float, default=time.time)
+    last_seen = Column(Float, default=time.time, index=True)
+
+
+class AgentUpdateState(Base):
+    """PC별 업데이트 상태: pending(대기) | hidden(숨김) | installed | failed (마지막 설치 결과 포함)"""
+    __tablename__ = "agent_update_states"
+
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), primary_key=True)
+    update_id = Column(String(64), primary_key=True, index=True)
+    state = Column(String(16), default="pending", index=True)
+    result_code = Column(Integer, nullable=True)
+    hresult = Column(String(16), default="")
+    phase = Column(String(16), default="")  # download | install (실패 단계)
+    updated_at = Column(Float, default=time.time)
+
+
+class UpdateRule(Base):
+    """UpdateID 규칙 (KB 번호가 없는 업데이트용). KB 규칙(kb_rules)과 함께 적용되며 같은 업데이트면 이 규칙이 우선"""
+    __tablename__ = "update_rules"
+
+    update_id = Column(String(64), primary_key=True)
+    ring = Column(String(32), primary_key=True)  # '*' 또는 링 이름
+    action = Column(String(16), nullable=False)  # block | allow | install
+    kb = Column(String(32), default="")
+    title = Column(String(512), default="")
+    note = Column(String(256), default="")
+    updated_at = Column(Float, default=time.time)
+
+
+class WuJob(Base):
+    """Windows 업데이트 설치 작업 1건 (PC 1대). 에이전트가 진행률·업데이트별 결과를 보고"""
+    __tablename__ = "wu_jobs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), index=True)
+    mode = Column(String(16), default="all")  # all | selected
+    uids_json = Column(Text, default="[]")
+    # queued(전달 전) | sent | window | downloading | installing | reboot | done | partial | failed | cancelled
+    state = Column(String(16), default="queued", index=True)
+    progress = Column(Integer, default=0)
+    detail = Column(String(256), default="")
+    results_json = Column(Text, default="[]")
+    reboot_required = Column(Boolean, default=False)
+    agent_rev = Column(Integer, default=0)  # 에이전트 보고 순번 (늦게 도착한 옛 보고 무시)
+    created_by = Column(String(64), default="")
+    created_at = Column(Float, default=time.time, index=True)
+    updated_at = Column(Float, default=time.time)
+    finished_at = Column(Float, nullable=True)
+
+
+class MaintWindow(Base):
+    """배포 그룹(ring)별 업데이트 설치 유지보수 시간대"""
+    __tablename__ = "maint_windows"
+
+    ring = Column(String(32), primary_key=True)
+    enabled = Column(Boolean, default=False)
+    days = Column(String(32), default="0,1,2,3,4")  # 월=0 … 일=6, 시작 시각이 속한 날 기준
+    start = Column(String(5), default="22:00")
+    end = Column(String(5), default="06:00")  # 시작보다 이르면 다음 날까지
+    grace_min = Column(Integer, default=60)  # 로그인 사용자가 있을 때 재부팅 유예(분)
+    auto_reboot = Column(Boolean, default=False)  # 기본은 강제 재부팅하지 않음
+    updated_at = Column(Float, default=time.time)

@@ -52,6 +52,11 @@ pyinstaller --noconfirm --onedir --clean `
     --hidden-import "dlp_audit" `
     --hidden-import "autostart" `
     --hidden-import "transport" `
+    --hidden-import "wua_com" `
+    --hidden-import "wu_jobs" `
+    --hidden-import "win32com.client" `
+    --hidden-import "pythoncom" `
+    --hidden-import "win32ts" `
     "$Root\agent\service.py"
 
 Write-Host "=== 4. NSIS 설치 마법사 빌드 (Console & Agent) ===" -ForegroundColor Cyan

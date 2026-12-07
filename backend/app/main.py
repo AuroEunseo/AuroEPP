@@ -18,7 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, control_seq, packages
+from . import accounts, control_seq, packages, wu
 from .guards import RequestGuardMiddleware
 from .catalog_sync import sync_catalog_database
 from .database import BASE_DIR, SessionLocal, get_db, secure_data_dir
@@ -30,11 +30,13 @@ from .models import (
     EndpointLog,
     EventLog,
     KbRule,
+    MaintWindow,
     Notification,
     Policy,
     RegistryChange,
     UpdateCatalog,
     UpdateObservation,
+    UpdateRule,
 )
 from .schemas import (
     AccountCreateRequest,
@@ -308,8 +310,10 @@ def cleanup_old_records():
             reason = "PC가 켜지지 않음" if c.status == "queued" else "에이전트 수신 확인 없음"
             log_event(db, host, f"대기 명령 만료 [{c.cmd_type}] ({COMMAND_KEEP_DAYS}일 동안 {reason})")
             packages.on_command_expired(db, c)
+            wu.on_command_expired(db, c)
             db.delete(c)
         packages.cleanup(db)
+        wu.cleanup(db, now)
         db.commit()
     accounts.purge_expired_sessions()
     # 보관 기간이 지난 DB 백업도 함께 정리 (서버를 오래 재시작하지 않아도 기간을 넘기지 않도록)
@@ -568,6 +572,7 @@ app.add_middleware(RequestGuardMiddleware)
 
 # 프로그램 배포 API (SPA 기본 경로보다 먼저 등록해야 함)
 app.include_router(packages.router)
+app.include_router(wu.router)
 
 
 # ==========================================
@@ -965,6 +970,10 @@ def agent_checkin(
                     state="available", observed_at=now,
                 ))
                 update_keys.add(key)
+    if req.updates is not None:
+        wu.ingest_scan(db, agent, req.updates, now)  # UpdateID 기준 메타데이터 + PC별 상태 (v3.0 P1)
+    if req.wu_jobs:
+        wu.ingest_jobs(db, agent, req.wu_jobs, now)
     if req.history is not None:
         if req.updates is None:
             update_keys = {r[0] for r in db.query(UpdateObservation.event_key).filter(
@@ -1035,6 +1044,7 @@ def agent_checkin(
         commands_out.append({"id": c.id, "key": command_key(c), "type": c.cmd_type,
                              "payload": json.loads(c.payload_json or "{}")})
         packages.on_command_delivered(db, c)
+        wu.on_command_delivered(db, c)
         if waited > ONLINE_WINDOW_SEC:
             log_event(db, agent.hostname, f"대기 명령 전달 [{c.cmd_type}] (보관 {_fmt_duration(waited)} 후 적용)")
         if c.cmd_type == "reboot":
@@ -1053,6 +1063,9 @@ def agent_checkin(
     for r in sorted(rules_rows, key=lambda x: 0 if x.ring == "*" else 1):
         rule_map[r.kb] = r.action
     rules_out = [{"kb": k, "action": v} for k, v in sorted(rule_map.items())]
+    # UpdateID 규칙 (에이전트 1.4+). 규칙이 없으면 해시를 이전과 같게 유지해 불필요한 재검색을 막는다
+    urules_out = wu.rules_for(db, agent.ring)
+    rules_hash = policy_hash(rules_out) if not urules_out else policy_hash([rules_out, urules_out])
 
     usb_mode = effective_usb_mode(agent)
     policy_out = {"items": pol_items, "hash": policy_hash(pol_items)}
@@ -1062,7 +1075,8 @@ def agent_checkin(
     # (서버 PC 시계를 바로잡아 과거로 돌아가도 정책·명령 적용이 멈추지 않음)
     control = {
         "v": 1, "mid": agent.machine_id, "iat": now, "seq": control_seq.next_seq(),
-        "policy": policy_out, "rules": rules_out, "rules_hash": policy_hash(rules_out),
+        "policy": policy_out, "rules": rules_out, "rules_hash": rules_hash,
+        "urules": urules_out, "mwin": wu.window_for(db, agent.ring),
         "usb": {"mode": usb_mode, "temp_until": agent.usb_temp_until,
                 "temp_prev": (agent.usb_temp_prev or "block") if agent.usb_temp_until else ""},
         "commands": commands_out,
@@ -1428,6 +1442,9 @@ def get_dashboard_state(db: Session = Depends(get_db)):
 
     raw_active = db.query(Agent).filter(Agent.status == "active").order_by(Agent.hostname).all()
     active_agents = [_serialize_agent(a, pol_dict, now) for a in raw_active]
+    wu_jobs = wu.active_jobs_by_agent(db, now)
+    for d in active_agents:
+        d["wu_job"] = wu_jobs.get(d["machine_id"])
     pending_agents = [
         _serialize_agent(a, pol_dict, now)
         for a in db.query(Agent).filter(Agent.status == "pending").order_by(Agent.last_seen.desc()).all()
@@ -1524,6 +1541,9 @@ def agent_detail(machine_id: str, db: Session = Depends(get_db)):
             for c in sorted(agent.commands, key=lambda x: x.id) if c.status == "queued"
         ],
         "deployments": packages.agent_deployments(db, machine_id),
+        "wu_jobs": wu.agent_jobs(db, machine_id),
+        "wu_failed": wu.agent_failed_updates(db, machine_id),
+        "wu_supports_jobs": wu.supports_jobs(agent),
         "registry_changes": [
             {
                 "id": c.id, "ts": c.ts, "source": c.source, "policy_hash": c.policy_hash,
@@ -1612,6 +1632,7 @@ CMD_LABEL = {
     "hide_kb": "KB 숨기기", "unhide_kb": "KB 숨김 해제", "reboot": "재부팅", "shutdown": "전원 종료",
     "report_history": "전체 이력 보고", "reg_rollback": "레지스트리 롤백",
     "pkg_install": "프로그램 설치", "pkg_uninstall": "프로그램 삭제",
+    "wu_install": "업데이트 설치 작업", "wu_cancel": "업데이트 작업 취소",
 }
 
 
@@ -1631,6 +1652,7 @@ def cancel_queued_command(machine_id: str, command_id: int, db: Session = Depend
             ch.rollback_state = ""
             ch.rollback_msg = "롤백 요청 취소됨"
     packages.on_command_cancelled(db, c)
+    wu.on_command_cancelled(db, c)
     db.delete(c)
     log_event(db, "console", f"대기 명령 취소 [{CMD_LABEL.get(c.cmd_type, c.cmd_type)}] → {agent.hostname}")
     db.commit()
@@ -1859,6 +1881,8 @@ def delete_ring(ring_name: str, db: Session = Depends(get_db)):
 
     db.query(Agent).filter(Agent.ring == ring_name).update({"ring": "ring1"})
     db.query(KbRule).filter(KbRule.ring == ring_name).delete()
+    db.query(UpdateRule).filter(UpdateRule.ring == ring_name).delete()
+    db.query(MaintWindow).filter(MaintWindow.ring == ring_name).delete()
     db.query(Policy).filter(Policy.ring == ring_name).delete()
 
     log_event(db, "console", f"배포 링 삭제 완료: {ring_name} (소속 PC → ring1 이동)")
@@ -1883,6 +1907,8 @@ def rename_ring(old_ring: str, payload: dict, db: Session = Depends(get_db)):
     pol.ring = new_ring
     db.query(Agent).filter(Agent.ring == old_ring).update({"ring": new_ring})
     db.query(KbRule).filter(KbRule.ring == old_ring).update({"ring": new_ring})
+    db.query(UpdateRule).filter(UpdateRule.ring == old_ring).update({"ring": new_ring})
+    db.query(MaintWindow).filter(MaintWindow.ring == old_ring).update({"ring": new_ring})
     log_event(db, "console", f"배포 그룹 이름 변경: {old_ring} → {new_ring}")
     db.commit()
     return {"ok": True}

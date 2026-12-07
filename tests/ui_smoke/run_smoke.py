@@ -108,6 +108,25 @@ def seed(srv_dir):
                          "device": "합성 USB 메모리", "user": "SYN\\user01", "process": "explorer.exe", "count": 2}},
         ],
     }, headers={"X-Machine-ID": "SYN-1", "X-Agent-Token": "tok1" * 8})
+    # v3.0 P1 합성 데이터 (SYN-1 = 에이전트 1.4.0): UpdateID 가 있는 대기 업데이트 + KB 없는 합성 드라이버,
+    # 드라이버 설치 작업 1건과 그 실패 결과 보고 (실제 업데이트·드라이버 아님)
+    syn1 = {"X-Machine-ID": "SYN-1", "X-Agent-Token": "tok1" * 8}
+    upd = [
+        {"id": "5f0c0000-0000-4000-8000-000000000001", "kb": "KB5099999", "title": "2026-11 누적 업데이트 (합성)",
+         "size": 104857600, "hid": False, "rb": True, "cat": "Security Updates"},
+        {"id": "5f0c0000-0000-4000-8000-000000000002", "kb": "", "title": "Synthetic Corp - Display - 31.0.0.1 (합성 드라이버)",
+         "size": 20971520, "hid": False, "cat": "Drivers", "drv": True},
+    ]
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-01", "agent_ver": "1.4.0", "ack_supported": True,
+                                 "updates": upd}, headers=syn1)
+    call("/api/wu/jobs", {"machine_ids": ["SYN-1"], "mode": "selected", "update_ids": [upd[1]["id"]]}, t)
+    jid = call("/api/wu/jobs?machine_id=SYN-1", None, t)["jobs"][0]["id"]
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-01", "agent_ver": "1.4.0", "ack_supported": True,
+                                 "wu_jobs": [{"job_id": jid, "rev": 5, "state": "failed", "progress": 100,
+                                              "detail": "설치 성공 0건, 실패 1건 (합성)",
+                                              "results": [{"uid": upd[1]["id"], "kb": "", "title": upd[1]["title"],
+                                                           "drv": True, "phase": "install", "rc": 4,
+                                                           "hr": "0x80070643"}]}]}, headers=syn1)
     call("/api/auth/logout", {}, t)
     # 로그인 시 '콘솔 시작 검색'이 온라인 PC를 대상으로 하도록 마지막 통신 시각을 현재로
     c = sqlite3.connect(os.path.join(srv_dir, "aurora_enterprise.db"))

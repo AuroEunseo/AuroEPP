@@ -12,6 +12,101 @@ export interface UpdateItem {
   date?: string;
   rc?: number; // 결과 코드: 2 성공, 3 부분 성공, 4 실패, 5 중단
   op?: number; // 1 설치, 2 제거
+  drv?: boolean; // 드라이버 업데이트 (에이전트 1.4+)
+  hr?: string; // 설치 이력의 오류 코드 (에이전트 1.4+)
+}
+
+/** v3.0 P1: Windows 업데이트 설치 작업 */
+export type WuJobState =
+  | 'queued' | 'sent' | 'window' | 'downloading' | 'installing' | 'reboot'
+  | 'done' | 'partial' | 'failed' | 'cancelled';
+
+export interface WuJobResult {
+  uid: string;
+  kb: string;
+  title: string;
+  drv?: boolean;
+  phase: 'download' | 'install' | 'skip';
+  rc: number | null;
+  rc_text?: string;
+  hr: string;
+  hr_text?: string;
+  reboot?: boolean;
+  note?: string;
+}
+
+export interface WuJob {
+  id: number;
+  state: WuJobState;
+  state_label: string;
+  progress: number;
+  detail: string;
+  mode: 'all' | 'selected';
+  count: number;
+  reboot_required: boolean;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  finished_at?: number | null;
+  results?: WuJobResult[];
+  hostname?: string;
+  machine_id?: string;
+}
+
+export interface WuFailure {
+  rc: number | null;
+  rc_text: string;
+  hr: string;
+  hr_text: string;
+  phase: string;
+  at: number;
+}
+
+export interface WuRuleRef {
+  ring: string;
+  action: 'block' | 'allow' | 'install';
+}
+
+/** 사내 PC가 보고한 업데이트 (UpdateID 기준) */
+export interface WuUpdateRow {
+  update_id: string;
+  kb: string;
+  title: string;
+  kind: 'software' | 'driver';
+  category: string;
+  severity: string;
+  size: number;
+  reboot: boolean;
+  last_seen: number;
+  pending: number;
+  hidden: number;
+  failed: number;
+  installed: number;
+  uid_rules: WuRuleRef[];
+  kb_rules: WuRuleRef[];
+}
+
+export interface WuUpdateAgent {
+  machine_id: string;
+  hostname: string;
+  ring: string;
+  online: boolean;
+  state: 'pending' | 'hidden' | 'installed' | 'failed';
+  rc: number | null;
+  rc_text: string;
+  hr: string;
+  hr_text: string;
+  phase: string;
+  updated_at: number;
+}
+
+export interface MaintWindowCfg {
+  enabled: boolean;
+  days: number[]; // 월=0 … 일=6
+  start: string;
+  end: string;
+  grace_min: number;
+  auto_reboot: boolean;
 }
 
 export interface Agent {
@@ -51,6 +146,8 @@ export interface Agent {
   usb_temp_until?: number | null;
   /** 메인보드 시리얼 ('미기록' = 제조사가 기록하지 않음) */
   board_serial?: string;
+  /** 진행 중이거나 최근(3일) 끝난 업데이트 설치 작업 */
+  wu_job?: WuJob | null;
 }
 
 export interface PolicyItem {
@@ -138,6 +235,9 @@ export interface AgentDetail {
   hist: UpdateItem[];
   hist_ts?: number | null;
   registry_changes: RegistryChange[];
+  wu_jobs?: WuJob[];
+  wu_failed?: Record<string, WuFailure>;
+  wu_supports_jobs?: boolean;
 }
 
 export interface NotificationItem {

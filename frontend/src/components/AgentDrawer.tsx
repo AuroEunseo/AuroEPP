@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { X, Download, EyeOff, Eye, ShieldOff, RefreshCw, Trash2, History, Undo2, Wrench, Clock, Package } from 'lucide-react';
-import { Agent, AgentDetail, QueuedCommand, RegistryChange } from '../types';
+import { Agent, AgentDetail, QueuedCommand, RegistryChange, UpdateItem, WuJob } from '../types';
+import { WuJobBadge, WU_CANCELLABLE } from './updates/WuJobBadge';
 import { useConsole } from '../context/ConsoleContext';
 import { apiFetch, errorMessage } from '../api';
 import { DeploymentBadge } from './programs/DeploymentBadge';
@@ -51,6 +52,7 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
   const [detail, setDetail] = useState<AgentDetail | null>(null);
   const [detailError, setDetailError] = useState('');
   const [historyRequested, setHistoryRequested] = useState<'idle' | 'queued' | 'offline'>('idle');
+  const [openJob, setOpenJob] = useState<number | null>(null);
   const machineId = agent?.machine_id;
 
   const loadDetail = useCallback(async () => {
@@ -89,6 +91,41 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
       else if (res.queued?.length) alert(`${agent.hostname} PC가 오프라인이라 대기열에 보관했습니다.\n다음 부팅(재연결) 시 바로 적용됩니다.`);
       onRefresh();
       loadDetail();
+    } catch (e) {
+      alert(errorMessage(e));
+    }
+  };
+
+  // v3.0 P1: 에이전트 1.4 이상은 설치 '작업'으로 보내 진행률·업데이트별 결과를 받는다 (이전 버전은 기존 명령)
+  const wuInstall = async (mode: 'all' | 'selected', u?: UpdateItem) => {
+    if (!detail?.wu_supports_jobs) {
+      if (mode === 'all') return sendCmd('install_all');
+      if (!u?.kb) return alert('이 에이전트 버전(1.3 이하)은 KB 번호가 없는 업데이트를 개별 설치할 수 없습니다.');
+      return sendCmd('install_kb', { kb: u.kb });
+    }
+    try {
+      const res = await apiFetch<{ sent: number; queued: string[]; busy: string[] }>('/wu/jobs', {
+        machine_ids: [agent.machine_id],
+        mode,
+        update_ids: mode === 'selected' && u?.id ? [u.id] : [],
+      });
+      if (res.busy?.length) alert('이 PC에 진행 중인 업데이트 설치 작업이 있습니다. 끝난 뒤 다시 요청하세요.');
+      else if (res.queued?.length) alert(`${agent.hostname} PC가 오프라인이라 대기열에 보관했습니다.\n다음 부팅(재연결) 시 바로 적용됩니다.`);
+      onRefresh();
+      loadDetail();
+    } catch (e) {
+      alert(errorMessage(e));
+    }
+  };
+
+  const cancelJob = async (j: WuJob) => {
+    if (!confirm(`업데이트 설치 작업 #${j.id} 을(를) 취소할까요?\n※ 설치가 이미 시작됐으면 끝까지 진행됩니다.`)) return;
+    try {
+      const r = await apiFetch<{ result: string }>(`/wu/jobs/${j.id}/cancel`, {});
+      if (r.result === 'requested') alert('취소를 요청했습니다. 다운로드 중이면 다음 업데이트 전에 멈춥니다.\n10분이 지나도 PC 응답이 없으면 한 번 더 눌러 강제 종료할 수 있습니다.');
+      else if (r.result === 'forced') alert('PC 응답이 없어 서버 기록에서 작업을 종료했습니다. 이제 새 설치 작업을 만들 수 있습니다.');
+      loadDetail();
+      onRefresh();
     } catch (e) {
       alert(errorMessage(e));
     }
@@ -148,6 +185,8 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
   const queuedCmds = detail?.queued_commands || [];
   const hist = detail?.hist || [];
   const changes = detail?.registry_changes || [];
+  const wuJobs = detail?.wu_jobs || [];
+  const wuFailed = detail?.wu_failed || {};
 
   return (
     <div className="drawer-backdrop" onClick={onClose}>
@@ -233,7 +272,8 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
           >
             <RefreshCw size={13} style={{ color: 'var(--accent-text)' }} /> 업데이트 다시 검색
           </button>
-          <button onClick={() => sendCmd('install_all')} className="btn btn-emerald">
+          <button onClick={() => wuInstall('all')} className="btn btn-emerald"
+                  title="차단 규칙·숨김 업데이트를 뺀 대기 업데이트 전체 (그룹 유지보수 시간대가 있으면 그 시간에 설치)">
             <Download size={13} /> 대기 전체 설치
           </button>
           {isAdmin ? (
@@ -288,6 +328,79 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
           </div>
         )}
 
+        {/* v3.0 P1: 업데이트 설치 작업 (진행률 · 업데이트별 결과) */}
+        {wuJobs.length > 0 && (
+          <div>
+            <h4 style={sectionTitle}>
+              <Download size={14} /> 업데이트 설치 작업 (최근 {wuJobs.length}건)
+            </h4>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {wuJobs.map((j) => (
+                <div key={j.id} style={{ ...subCard, padding: '9px 12px', fontSize: 12 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <span className="mono" style={{ color: 'var(--text-muted)' }}>#{j.id}</span>
+                    <WuJobBadge job={j} />
+                    <span>{j.mode === 'all' ? '대기 전체' : `${j.count}건 지정`}</span>
+                    <span style={{ color: 'var(--text-muted)' }}>{fmtTs(j.created_at)} · {j.created_by}</span>
+                    <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6 }}>
+                      {!!j.results?.length && (
+                        <button className="btn btn-ghost" style={{ padding: '3px 9px', fontSize: 11.5 }}
+                                onClick={() => setOpenJob(openJob === j.id ? null : j.id)}>
+                          결과 {openJob === j.id ? '접기' : `보기 (${j.results.length})`}
+                        </button>
+                      )}
+                      {WU_CANCELLABLE.includes(j.state) && (
+                        <button className="btn btn-ghost" style={{ padding: '3px 9px', fontSize: 11.5 }} onClick={() => cancelJob(j)}>
+                          <X size={12} /> 취소
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                  {j.detail && <div style={{ marginTop: 5, color: 'var(--text-secondary)' }}>{j.detail}</div>}
+                  {openJob === j.id && (
+                    <table className="data-table" style={{ fontSize: 11.5, marginTop: 8 }}>
+                      <thead>
+                        <tr>
+                          <th>업데이트</th>
+                          <th>단계</th>
+                          <th>결과</th>
+                          <th>원인</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(j.results || []).map((r, i) => {
+                          const ok = r.rc === 2 || r.rc === 3;
+                          return (
+                            <tr key={`${r.uid}-${i}`}>
+                              <td style={{ maxWidth: 220, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                                  title={r.title}>
+                                <span className="mono">{r.kb || (r.drv ? '드라이버' : 'KB 없음')}</span> {r.title}
+                              </td>
+                              <td>{r.phase === 'download' ? '다운로드' : r.phase === 'install' ? '설치' : '제외'}</td>
+                              <td>
+                                {r.phase === 'skip' ? (
+                                  <span className="badge">{r.note || '제외'}</span>
+                                ) : (
+                                  <span className={`badge ${ok ? 'badge-ok' : 'badge-danger'}`}>
+                                    {r.rc_text || r.rc}{r.reboot ? ' · 재부팅 필요' : ''}
+                                  </span>
+                                )}
+                              </td>
+                              <td>
+                                {r.hr ? <><span className="mono">{r.hr}</span> {r.hr_text}</> : '-'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* 대기 중인 Windows 업데이트 목록 */}
         <div>
           <h4 style={sectionTitle}>대기 중인 Windows 업데이트 ({agent.pend.length}건)</h4>
@@ -301,22 +414,35 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
                 <div key={u.id || idx} style={{ ...subCard, padding: 13, display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <span className="mono" style={{ fontWeight: 700, color: 'var(--accent-text)', fontSize: 12 }}>
-                      {u.kb || 'KB미상'}
+                      {u.kb || (u.drv ? 'KB 없음' : 'KB미상')}
+                      {u.drv && <span className="badge badge-warn" style={{ marginLeft: 6, fontSize: 10.5 }}>드라이버</span>}
                     </span>
                     <span className={`badge ${u.hid ? 'badge-danger' : 'badge-ok'}`}>
                       {u.hid ? '숨김(차단됨)' : `${Math.round((u.size || 0) / 1048576)} MB`}
                     </span>
                   </div>
                   <div style={{ fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.45 }}>{u.title}</div>
+                  {u.id && wuFailed[u.id.toLowerCase()] && (
+                    <div style={{ fontSize: 11.5, color: '#f43f5e' }}>
+                      마지막 설치 실패 ({fmtTs(wuFailed[u.id.toLowerCase()].at)}):{' '}
+                      {wuFailed[u.id.toLowerCase()].rc_text}{' '}
+                      <span className="mono">{wuFailed[u.id.toLowerCase()].hr}</span>{' '}
+                      {wuFailed[u.id.toLowerCase()].hr_text}
+                    </div>
+                  )}
                   <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
                     <button
-                      onClick={() => sendCmd('install_kb', { kb: u.kb })}
+                      onClick={() => wuInstall('selected', u)}
                       className="btn btn-primary"
                       style={{ padding: '5px 11px', fontSize: 11.5 }}
                     >
                       <Download size={12} /> 단독 설치
                     </button>
-                    {!u.hid ? (
+                    {!u.kb ? (
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)', alignSelf: 'center' }}>
+                        차단은 [업데이트 규칙] 화면에서 (UpdateID)
+                      </span>
+                    ) : !u.hid ? (
                       <button
                         onClick={() => sendCmd('hide_kb', { kb: u.kb })}
                         className="btn btn-rose"

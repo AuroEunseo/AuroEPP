@@ -2,8 +2,10 @@ import React, { useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { apiFetch } from '../api';
 import { useConsole } from '../context/ConsoleContext';
+import { FleetUpdatesPanel } from '../components/updates/FleetUpdatesPanel';
+import { MaintWindowsPanel } from '../components/updates/MaintWindowsPanel';
 
-/** 3-2. Windows 업데이트 규칙 (KB 차단·허용 규칙 + 업데이트 카탈로그) */
+/** 3-2. Windows 업데이트 규칙 (사내 PC 업데이트 현황 · 유지보수 시간대 · 카탈로그 · KB 규칙) */
 export const KbRulesPage: React.FC = () => {
   const { state, fetchState, showToast, role } = useConsole();
 
@@ -24,9 +26,9 @@ export const KbRulesPage: React.FC = () => {
     <>
       <div className="page-header">
         <div>
-          <h2 className="page-title">Windows 업데이트 규칙 (KB 차단 / 허용)</h2>
+          <h2 className="page-title">Windows 업데이트 규칙 (KB · UpdateID)</h2>
           <p className="page-desc">
-            수집된 Windows 11 업데이트 요약 내역을 검토하고 문제가 우려되는 패치를 선택해 즉시 차단할 수 있습니다.
+            사내 PC의 대기 업데이트를 확인해 설치하거나 차단하고, 그룹별 설치 시간대를 정합니다. KB 번호가 없는 드라이버 업데이트도 다룰 수 있습니다.
           </p>
         </div>
         <button
@@ -39,6 +41,19 @@ export const KbRulesPage: React.FC = () => {
           <RefreshCw size={13} /> 지금 업데이트 목록 수집
         </button>
       </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 12px' }}>
+        <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>규칙 적용 대상:</span>
+        <select value={ruleScope} onChange={(e) => setRuleScope(e.target.value)} className="select-dark mono">
+          <option value="*">전체 그룹 (*)</option>
+          {Object.keys(state.policies).map((r) => (
+            <option key={r} value={r}>{r}</option>
+          ))}
+        </select>
+      </div>
+
+      <FleetUpdatesPanel ruleScope={ruleScope} />
+      <MaintWindowsPanel />
 
       <section className="glass-card panel">
         <div className="panel-header">
