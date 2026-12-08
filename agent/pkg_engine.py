@@ -5,6 +5,9 @@
 - 설치 파일 다운로드(진행률) + SHA-256·크기 검증, 같은 파일은 캐시 재사용
 - MSI: msiexec /qn 무인 설치·삭제, EXE: 등록된 무인 옵션으로 실행, 드라이버(zip): 서명 확인 후 pnputil (v3.0 P4)
 - 제한 시간 초과 시 설치 프로세스를 강제 종료 (SYSTEM 권한이라 설치 화면이 보이지 않아 멈출 수 있음)
+- v3.0 P6: 감지 규칙(ProductCode·파일 버전·레지스트리)으로 설치 여부·업그레이드 판정, 끊긴 다운로드 이어받기
+  (받은 부분은 보관하고 Range 로 나머지만, 끝나면 파일 전체 SHA-256 재확인 — PKG-1), 스크립트(ps1·cmd) 실행과
+  출력 끝 4KB 수집 (PKG-2)
 """
 import base64
 import hashlib
@@ -15,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 from cryptography.exceptions import InvalidSignature
@@ -291,8 +295,92 @@ def collect_software(include_system_profile: bool = False) -> list[dict]:
 
 
 def public_software(items: list[dict]) -> list[dict]:
-    """서버로 보낼 때는 이름·버전·게시자만"""
-    return [{"name": s["name"], "version": s["version"], "publisher": s["publisher"]} for s in items]
+    """서버로 보낼 때는 이름·버전·게시자 + MSI ProductCode (v3.0 P6 감지 규칙)"""
+    return [{"name": s["name"], "version": s["version"], "publisher": s["publisher"],
+             "product_code": s.get("product_code", "")} for s in items]
+
+
+# ==========================================================
+# 감지 규칙 (v3.0 P6, S2)
+# ==========================================================
+def ver_tuple(v: str) -> tuple:
+    nums = [int(x) for x in re.findall(r"\d+", v or "")][:4]
+    while nums and nums[-1] == 0:
+        nums.pop()
+    return tuple(nums)
+
+
+def file_version(path: str) -> str:
+    """실행 파일·DLL 의 파일 버전 (없으면 '')"""
+    try:
+        import win32api
+
+        info = win32api.GetFileVersionInfo(path, "\\")
+        ms, ls = info["FileVersionMS"], info["FileVersionLS"]
+        return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _reg_value(spec: str) -> tuple[bool, str]:
+    """'HKLM\\경로|값이름' — 64비트 보기 먼저, 없으면 32비트 보기"""
+    if not IS_WIN or "|" not in spec or not spec.upper().startswith("HKLM\\"):
+        return False, ""
+    path, name = spec[5:].split("|", 1)
+    for view in (0x0100, 0x0200):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ | view) as k:
+                return True, str(winreg.QueryValueEx(k, name)[0]).strip()[:64]
+        except OSError:
+            continue
+    return False, ""
+
+
+def eval_detect(t: str, v: str, name: str = "", software: list[dict] | None = None) -> tuple[bool, str]:
+    """(설치됨, 버전)"""
+    t = t or "name"
+    if t == "none":
+        return False, ""
+    if t == "msi":
+        code = (v or "").upper()
+        for s in software if software is not None else collect_software():
+            if s.get("product_code", "").upper() == code:
+                return True, s.get("version", "")
+        return False, ""
+    if t == "file":
+        path = os.path.expandvars(v or "")
+        if "%" in path or not os.path.isfile(path):
+            return False, ""
+        return True, file_version(path)
+    if t == "reg":
+        return _reg_value(v or "")
+    hit = find_installed(name)
+    return (True, hit["version"]) if hit else (False, "")
+
+
+def eval_control_detects(pdet: list, software: list[dict] | None = None) -> dict:
+    """서버가 보낸 감지 규칙(파일·레지스트리) 평가 결과 {package_id: [설치됨, 버전]}"""
+    out = {}
+    for d in (pdet or [])[:200]:
+        if isinstance(d, dict) and d.get("t") in ("file", "reg", "msi") and str(d.get("id", "")).isdigit():
+            try:
+                found, ver = eval_detect(d["t"], str(d.get("v") or ""), software=software)
+            except Exception:  # noqa: BLE001
+                found, ver = False, ""
+            out[str(d["id"])] = [found, ver]
+    return out
+
+
+def already_installed(body: dict) -> str:
+    """설치 전 확인: 같은 버전 이상이 이미 있으면 그 설명, 아니면 ''"""
+    det = body.get("detect") or {}
+    t = det.get("t") or "name"
+    if t == "none" or not body.get("version"):
+        return ""
+    found, ver = eval_detect(t, det.get("v", ""), body.get("detect_name") or body.get("name", ""))
+    if found and ver and ver_tuple(ver) >= ver_tuple(body["version"]):
+        return f"이미 같은 버전 이상 설치됨 ({ver}) — 설치를 건너뜀"
+    return ""
 
 
 def find_installed(detect_name: str, include_system_profile: bool = False) -> dict | None:
@@ -331,38 +419,69 @@ def download(server_url: str, ident: dict, body: dict, on_progress) -> str:
         return path
     os.makedirs(folder, exist_ok=True)
     url = f"{server_url}/api/agent/packages/{body['package_id']}/file"
-    last_err = None
-    for attempt in range(1, 4):
+    tmp = path + ".part"  # 받은 부분은 지우지 않고 남겨 두었다가 이어받는다 (서비스 재시작 후에도)
+    size = int(body["size"])
+    last_err, fails, waited = None, 0, 0.0
+    while True:
+        have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        if have > size:
+            os.remove(tmp)
+            have = 0
+        if have == size:
+            break
+        headers = {"X-Machine-ID": ident["machine_id"], "X-Agent-Token": ident["agent_token"]}
+        if have:
+            headers["Range"] = f"bytes={have}-"
         try:
-            req = urllib.request.Request(url, headers={"X-Machine-ID": ident["machine_id"], "X-Agent-Token": ident["agent_token"]})
-            h = hashlib.sha256()
-            got, last_pct = 0, -1
-            tmp = path + ".part"
-            with transport.urlopen(req, timeout=60) as resp, open(tmp, "wb") as f:
-                while True:
-                    chunk = resp.read(1024 * 256)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    h.update(chunk)
-                    got += len(chunk)
-                    pct = int(got * 100 / max(1, body["size"]))
-                    if pct >= last_pct + 2:
-                        last_pct = pct
-                        on_progress(min(pct, 100), f"{got / 1048576:.1f} / {body['size'] / 1048576:.1f} MB")
-            if got != body["size"] or h.hexdigest() != body["sha256"]:
+            req = urllib.request.Request(url, headers=headers)
+            with transport.urlopen(req, timeout=60) as resp:
+                status = getattr(resp, "status", 200)
+                mode = "ab" if have and status == 206 else "wb"
+                got = have if mode == "ab" else 0
+                if have and mode == "wb":
+                    log.info("서버가 이어받기를 지원하지 않아 처음부터 받습니다")
+                elif have:
+                    on_progress(int(have * 100 / max(1, size)), f"이어받기 {have / 1048576:.1f} MB 부터")
+                last_pct = -1
+                with open(tmp, mode) as f:
+                    while True:
+                        chunk = resp.read(1024 * 256)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        got += len(chunk)
+                        pct = int(got * 100 / max(1, size))
+                        if pct >= last_pct + 2:
+                            last_pct = pct
+                            on_progress(min(pct, 100), f"{got / 1048576:.1f} / {size / 1048576:.1f} MB")
+            fails = 0
+        except urllib.error.HTTPError as e:
+            if e.code == 503 and waited < 3600:  # 동시 다운로드 상한 — 받은 부분은 두고 기다렸다 이어받는다
+                delay = min(60.0, float(e.headers.get("Retry-After") or 30))
+                on_progress(int(have * 100 / max(1, size)), "다른 PC 다운로드가 많아 잠시 후 이어받음")
+                time.sleep(delay)
+                waited += delay
+                continue
+            if e.code == 416:  # 받은 부분이 서버 파일과 맞지 않음 → 처음부터
                 os.remove(tmp)
-                raise PackageError("받은 파일이 서버에 등록된 파일과 다릅니다 (크기 또는 SHA-256 불일치) — 실행하지 않음")
-            os.replace(tmp, path)
-            _trim_cache()
-            return path
-        except PackageError:
-            raise
-        except Exception as e:
-            last_err = e
-            log.warning("설치 파일 다운로드 실패 (%d/3): %s", attempt, e)
-            time.sleep(3 * attempt)
-    raise PackageError(f"설치 파일 다운로드 실패: {last_err}")
+                continue
+            if e.code in (403, 404, 410):
+                raise PackageError(f"설치 파일을 받을 수 없음 (서버 응답 {e.code}) — 배포가 취소되었거나 파일이 삭제됨")
+            last_err, fails = e, fails + 1
+        except Exception as e:  # noqa: BLE001 (연결 끊김 등: 받은 부분을 두고 다시)
+            last_err, fails = e, fails + 1
+        if fails:
+            if fails > 5:
+                raise PackageError(f"설치 파일 다운로드 실패 (받은 부분은 보관, 다시 배포하면 이어받음): {last_err}")
+            log.warning("설치 파일 다운로드 끊김 (%d/5): %s — 받은 부분부터 다시", fails, last_err)
+            time.sleep(min(30, 3 * fails))
+    # PKG-1: 이어받은 경우에도 파일 전체를 다시 계산해 서버 해시와 같을 때만 사용
+    if os.path.getsize(tmp) != size or _sha256(tmp) != body["sha256"]:
+        os.remove(tmp)
+        raise PackageError("받은 파일이 서버에 등록된 파일과 다릅니다 (크기 또는 SHA-256 불일치) — 실행하지 않음")
+    os.replace(tmp, path)
+    _trim_cache()
+    return path
 
 
 def _trim_cache():
@@ -425,8 +544,78 @@ def log_tail(path: str, max_chars: int = 600) -> str:
         return ""
 
 
+OUTPUT_MAX = 4096
+
+
+def _decode_output(raw: bytes) -> str:
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or (len(raw) > 8 and raw[1:8:2] == b"\x00\x00\x00\x00"):
+        try:
+            return raw.decode("utf-16", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+    for enc in ("utf-8", "cp949"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def script_command(path: str, args: str) -> list[str]:
+    """ps1 = PowerShell (실행 정책 무시, 프로필 없음) / cmd·bat = cmd.exe. 인자는 등록된 '설치 옵션'"""
+    ext = os.path.splitext(path)[1].lower()
+    extra = args.split() if args else []
+    if ext == ".ps1":
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path] + extra
+    if ext in (".cmd", ".bat"):
+        return ["cmd.exe", "/d", "/c", path] + extra
+    raise PackageError(f"지원하지 않는 스크립트 형식: {ext}")
+
+
+def run_script(path: str, body: dict) -> tuple[int, str, str]:
+    """(종료 코드, 결과 설명, 출력 끝 4KB). 0 이 아니면 실패로 본다"""
+    out_path = os.path.join(LOG_DIR, f"script_{body['deployment_id']}.log")
+    os.makedirs(LOG_DIR, exist_ok=True)
+    cmd = script_command(path, (body.get("install_args") or "").strip())
+    timeout = int(body.get("timeout_min") or 30) * 60
+    log.info("스크립트 실행: %s", " ".join(cmd))
+    with open(out_path, "wb") as out:
+        proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                creationflags=NOWIN, cwd=os.path.dirname(path) or None)
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if IS_WIN:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=NOWIN)
+            else:
+                proc.kill()
+            proc.wait()
+            code = None
+    with open(out_path, "rb") as f:
+        f.seek(max(0, os.path.getsize(out_path) - OUTPUT_MAX * 2))
+        text = _decode_output(f.read())[-OUTPUT_MAX:]
+    if code is None:
+        raise ScriptError(f"{timeout // 60}분 안에 끝나지 않아 강제 종료했습니다", None, text)
+    if code != 0:
+        raise ScriptError("스크립트가 오류로 끝남 (0 이 아닌 종료 코드)", code, text)
+    return code, "스크립트 정상 종료", text
+
+
+class ScriptError(PackageError):
+    def __init__(self, msg: str, exit_code: int | None, output: str):
+        super().__init__(msg, exit_code)
+        self.output = output
+
+
 def install(path: str, body: dict) -> tuple[int, str]:
     os.makedirs(LOG_DIR, exist_ok=True)
+    if body["kind"] == "script":
+        # v3.0 P6: 스크립트 — 서명된 명령으로만 실행, 출력 끝 4KB 를 body["_output"] 에 담아 보고 (PKG-2)
+        if not os.path.exists(path) or _sha256(path) != body["sha256"]:
+            raise PackageError("실행 직전 스크립트 파일 확인 실패 (SHA-256 불일치) — 실행하지 않음")
+        code, note, out = run_script(path, body)
+        body["_output"] = out
+        return code, note
     if body["kind"] == "driver":
         # v3.0 P4: INF 드라이버 묶음(zip) — 카탈로그 서명 확인 후 pnputil 로 설치 (wmi_inv.py)
         if not os.path.exists(path) or _sha256(path) != body["sha256"]:
@@ -513,6 +702,8 @@ def check_uninstaller(cmd: str) -> None:
 
 
 def uninstall(body: dict) -> tuple[int, str]:
+    if body.get("kind") == "script":
+        raise PackageError("스크립트는 삭제할 수 없습니다 (실행만 가능).")
     if body.get("kind") == "driver":
         raise PackageError("드라이버는 삭제 대신 [드라이버 관리 › 롤백]으로 이전 버전으로 되돌립니다.")
     timeout = int(body.get("timeout_min") or 30)

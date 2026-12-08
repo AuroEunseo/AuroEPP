@@ -18,6 +18,17 @@ if len(sys.argv) >= 3 and sys.argv[1] == "--reset-password":
     print("     로그인 후 설정 탭에서 비밀번호를 변경해야 다른 메뉴를 사용할 수 있습니다.")
     sys.exit(0)
 
+# 비상용 2단계 인증 초기화 (관리자가 OTP 기기를 잃어버렸고 다른 관리자가 없을 때, v3.0 P6)
+#   AuroraServerEngine.exe --reset-totp admin
+if len(sys.argv) >= 3 and sys.argv[1] == "--reset-totp":
+    from app.auth_ext import reset_totp  # noqa: E402
+
+    if reset_totp(sys.argv[2]):
+        print(f"[OK] '{sys.argv[2]}' 계정의 2단계 인증을 초기화했습니다. 다음 로그인 때 다시 등록합니다.")
+        sys.exit(0)
+    print(f"[실패] '{sys.argv[2]}' 계정을 찾을 수 없습니다.")
+    sys.exit(1)
+
 from app.main import app  # noqa: E402
 from app.settings import SERVER_CONFIG  # noqa: E402
 

@@ -72,5 +72,6 @@ export function errorMessage(e: any): string {
   if (e?.message === 'NOT_READY') return '서버가 DB를 준비하는 중입니다. 잠시 후 다시 시도하세요.';
   if (e?.message === 'UNAUTHORIZED') return '로그인이 만료되었습니다. 다시 로그인하세요.';
   if (e?.message === 'PASSWORD_CHANGE_REQUIRED') return '비밀번호를 먼저 변경해야 합니다.';
+  if (e?.message === 'TOTP_SETUP_REQUIRED') return '관리자 2단계 인증을 먼저 등록해야 합니다.';
   return e?.message || String(e);
 }

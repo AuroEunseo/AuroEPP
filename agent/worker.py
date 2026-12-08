@@ -37,7 +37,7 @@ from wua_engine import (
     enforce_updates,
 )
 
-AGENT_VER = "1.8.0"  # electron-agent/package.json 의 version 과 맞춰 관리
+AGENT_VER = "1.9.0"  # electron-agent/package.json 의 version 과 맞춰 관리
 CHECKIN_INTERVAL = 20
 # Windows Update 검색은 무거운 작업(CPU·네트워크)이라 주기적으로 하지 않는다.
 # 검색 시점: ① 콘솔이 요청할 때(콘솔 첫 접속 시 자동 1회, [업데이트 다시 검색] 버튼, PC별 [즉시 스캔])
@@ -176,6 +176,7 @@ class AgentWorker:
         self.pkg_queue: queue.Queue = queue.Queue()
         self.ident: dict | None = None
         self.software_dirty = True  # 설치 프로그램 목록을 다음 체크인 때 보고할지
+        self.pdet: list = pkg_engine.load_control_state().get("pdet") or []  # v3.0 P6 감지 규칙(파일·레지스트리)
         self.pending_progress: list[dict] = []  # 전송 실패한 배포 결과 (다음 체크인 전에 재전송)
         self.pending_endpoint_events: list[dict] = self._load_endpoint_queue()
         self.queue_overflow = 0  # 대기열 상한을 넘어 버린 기록 수 (콘솔에 보고)
@@ -1084,9 +1085,12 @@ class AgentWorker:
     # ------------------------------------------------------------------
     # 프로그램 배포 (서명 검증 → 다운로드 → 해시 확인 → 무인 설치/삭제)
     # ------------------------------------------------------------------
-    def _report_progress(self, did: int, status: str, progress: int = 0, message: str = "", exit_code=None):
+    def _report_progress(self, did: int, status: str, progress: int = 0, message: str = "", exit_code=None,
+                         output: str = ""):
         item = {"deployment_id": did, "status": status, "progress": progress, "message": message[:500],
                 "exit_code": exit_code}
+        if output:
+            item["output"] = output[-4096:]  # 스크립트 출력 끝 4KB (v3.0 P6)
         if not self._post_progress(item) and status in ("success", "failed"):
             with self.lock:
                 self.pending_progress.append(item)  # 최종 결과는 반드시 전달되도록 보관 후 재전송
@@ -1132,6 +1136,13 @@ class AgentWorker:
         tid = self.tasks.start("package", title, ref=did)
         log.info("프로그램 %s 시작: %s (배포 #%s)", verb, title, did)
         try:
+            if action == "install" and body.get("kind") not in ("driver",):
+                skip = pkg_engine.already_installed(body)  # v3.0 P6 감지 규칙: 같은 버전 이상이면 건너뜀
+                if skip:
+                    self._report_progress(did, "success", 100, skip, 0)
+                    self.tasks.finish(tid, True, skip)
+                    log.info("프로그램 설치 건너뜀: %s — %s", title, skip)
+                    return
             if action == "install":
                 self.tasks.update(tid, status="다운로드 중", progress=0)
                 self._report_progress(did, "downloading", 0, "다운로드 시작")
@@ -1161,6 +1172,28 @@ class AgentWorker:
                 self.tasks.finish(tid, True, msg)
                 log.info("드라이버 설치 완료: %s (종료 코드 %s) %s", title, code, msg)
                 return
+            if body.get("kind") == "script":
+                out = body.get("_output", "")
+                self._report_progress(did, "success", 100, note, code, output=out)
+                self.tasks.finish(tid, True, note)
+                log.info("스크립트 실행 완료: %s (종료 코드 %s)", title, code)
+                return
+            det = body.get("detect") or {}
+            if action == "install" and det.get("t") in ("msi", "file", "reg"):
+                # v3.0 P6: 감지 규칙으로 설치 확인 (표시 이름보다 정확)
+                ok, ver = pkg_engine.eval_detect(det["t"], det.get("v", ""))
+                if not ok:
+                    raise pkg_engine.PackageError(
+                        f"설치 프로그램은 끝났지만 감지 규칙({det['t']})으로 설치가 확인되지 않음 — 규칙 또는 설치 옵션 점검 필요",
+                        exit_code=code)
+                if ver and body.get("version") and pkg_engine.ver_tuple(ver) < pkg_engine.ver_tuple(body["version"]):
+                    raise pkg_engine.PackageError(
+                        f"설치 후 버전이 {ver} 로 등록 버전 {body['version']} 보다 낮음 (업그레이드되지 않음)", exit_code=code)
+                msg = " · ".join(x for x in (note, f"감지 규칙으로 설치 확인 ({ver or '버전 정보 없음'})") if x)
+                self._report_progress(did, "success", 100, msg, code)
+                self.tasks.finish(tid, True, msg)
+                log.info("프로그램 설치 완료: %s (종료 코드 %s) %s", title, code, msg)
+                return
             # 설치 여부 확인: '프로그램 추가/제거' 목록에서 다시 찾아본다
             found = pkg_engine.find_installed(body.get("detect_name") or body["name"], include_system_profile=True)
             if action == "install" and found and found.get("scope") == "system_profile":
@@ -1177,7 +1210,7 @@ class AgentWorker:
             self.tasks.finish(tid, True, msg)
             log.info("프로그램 %s 완료: %s (종료 코드 %s) %s", verb, title, code, msg)
         except pkg_engine.PackageError as e:
-            self._report_progress(did, "failed", 0, str(e), e.exit_code)
+            self._report_progress(did, "failed", 0, str(e), e.exit_code, output=getattr(e, "output", ""))
             self.tasks.finish(tid, False, str(e))
             log.warning("프로그램 %s 실패: %s — %s", verb, title, e)
         except Exception as e:
@@ -1354,9 +1387,12 @@ class AgentWorker:
 
                 self._flush_progress()
                 software_payload = None
+                detect_payload = None
                 if self.software_dirty:
                     try:
-                        software_payload = pkg_engine.public_software(pkg_engine.collect_software())
+                        sw = pkg_engine.collect_software()
+                        software_payload = pkg_engine.public_software(sw)
+                        detect_payload = pkg_engine.eval_control_detects(self.pdet, sw)  # v3.0 P6
                     except Exception as e:
                         log.warning("설치 프로그램 목록 수집 실패: %s", e)
 
@@ -1386,7 +1422,7 @@ class AgentWorker:
                     "board_serial": hw_specs.get("board_serial", ""),
                     "ack_supported": True,
                     "acks": ack_payload,
-                    "caps": ["wu_job", "urules", "mwin", "reg2", "usb2", "drv", "hw"],
+                    "caps": ["wu_job", "urules", "mwin", "reg2", "usb2", "drv", "hw", "p6"],
                 }
                 with self.lock:
                     hw_payload = self.hw_pending
@@ -1428,6 +1464,8 @@ class AgentWorker:
                     body["endpoint_events"] = endpoint_payload
                 if software_payload is not None:
                     body["software"] = software_payload
+                    if detect_payload is not None:
+                        body["pkg_detect"] = detect_payload
 
                 try:
                     req = urllib.request.Request(
@@ -1473,7 +1511,7 @@ class AgentWorker:
                                    rules_hash=ctl.get("rules_hash"), commands=ctl.get("commands") or [],
                                    usb_mode=(ctl.get("usb") or {}).get("mode"), _usb=ctl.get("usb") or {},
                                    _seclog=ctl.get("security_log_mb"), urules=ctl.get("urules") or [],
-                                   _mwin=ctl.get("mwin"), _dpins=ctl.get("dpins"))
+                                   _mwin=ctl.get("mwin"), _dpins=ctl.get("dpins"), _pdet=ctl.get("pdet"))
                         self._write_status(control_ok=True, control_error="")
 
                     # 전송 성공한 레지스트리 변경 기록은 대기 목록에서 제거
@@ -1532,6 +1570,13 @@ class AgentWorker:
                                 pkg_engine.save_control_state(dpins=dp)  # 서버와 끊겨도 고정 유지
                                 # 고정이 바뀌면 서버 규칙 해시도 바뀌어 아래에서 규칙 적용 작업이 돈다 (새 고정 숨김·해제분 숨김 풀기)
                                 log.info("드라이버 버전 고정 %d건 반영 (Windows 업데이트 덮어쓰기 차단)", len(dp))
+                        pdet = res.get("_pdet")
+                        if isinstance(pdet, list) and pdet != self.pdet:
+                            # 감지 규칙이 바뀌면 설치 목록과 함께 다시 평가해 보고 (v3.0 P6)
+                            self.pdet = [d for d in pdet if isinstance(d, dict)][:200]
+                            pkg_engine.save_control_state(pdet=self.pdet)
+                            self.software_dirty = True
+                            self.wake_event.set()
                         mwin = res.get("_mwin")
                         if isinstance(mwin, dict) and mwin != self.mwin:
                             self.mwin = mwin

@@ -65,6 +65,8 @@ class Agent(Base):
     drv_hash = Column(String(32), default="", server_default="")
     drv_ts = Column(Float, nullable=True)
     drv_store_json = Column(Text, default="", server_default="")
+    # v3.0 P6 감지 규칙(파일·레지스트리) 평가 결과 {package_id: 버전 또는 ""}
+    pkg_detect_json = Column(Text, default="{}", server_default="{}")
 
     commands = relationship("AgentCommand", back_populates="agent", cascade="all, delete-orphan")
     reg_changes = relationship("RegistryChange", back_populates="agent", cascade="all, delete-orphan")
@@ -126,7 +128,7 @@ class SoftwarePackage(Base):
     stored_name = Column(String(128), nullable=False)  # 서버 보관 파일명 (packages/ 아래)
     size = Column(Integer, default=0)
     sha256 = Column(String(64), nullable=False)
-    kind = Column(String(8), default="exe")  # msi | exe | driver (INF zip, v3.0 P4)
+    kind = Column(String(8), default="exe")  # msi | exe | driver (INF zip, v3.0 P4) | script (ps1·cmd, v3.0 P6)
     install_args = Column(String(512), default="")  # MSI: 추가 속성, EXE: 무인 설치 옵션
     uninstall_cmd = Column(String(1024), default="")  # 비우면 '프로그램 추가/제거' 정보로 자동 제거
     detect_name = Column(String(256), default="")  # 설치 여부 확인용 표시 이름(부분 일치)
@@ -142,6 +144,10 @@ class SoftwarePackage(Base):
     sig_status = Column(String(16), default="")
     sig_signer = Column(String(256), default="")
     av_status = Column(String(16), default="")  # clean | detected | skipped
+    # v3.0 P6 감지 규칙(S2): name(표시 이름 = detect_name) | msi(ProductCode) | file(파일 버전) | reg(레지스트리 값)
+    detect_type = Column(String(8), default="name", server_default="name")
+    detect_value = Column(String(512), default="", server_default="")
+    prereq_json = Column(Text, default="[]", server_default="[]")  # 선행 프로그램 ID 목록 (S6)
     created_by = Column(String(64), default="")
     created_at = Column(Float, default=time.time)
     updated_at = Column(Float, default=time.time)
@@ -165,6 +171,12 @@ class PackageDeployment(Base):
     message = Column(String(512), default="")
     command_id = Column(Integer, nullable=True)  # 아직 전달 전이면 대기열 명령 ID (취소용)
     requested_by = Column(String(64), default="")
+    # v3.0 P6: 스크립트 출력 끝 4KB(S4) · 단계 배포 ID(S5) · 시도 횟수(재시도) · 선행 프로그램 배포 ID(S6, status=waiting)
+    output = Column(Text, default="", server_default="")
+    rollout_id = Column(Integer, nullable=True, index=True)
+    rollout_stage = Column(Integer, nullable=True)
+    attempt = Column(Integer, default=1, server_default="1")
+    after_id = Column(Integer, nullable=True)
     created_at = Column(Float, default=time.time, index=True)
     updated_at = Column(Float, default=time.time)
 
@@ -576,3 +588,26 @@ class HwChange(Base):
     acked_by = Column(String(64), default="")
     acked_at = Column(Float, nullable=True)
     note = Column(String(200), default="")
+
+
+# ============================================================ v3.0 P6 단계 배포
+class Rollout(Base):
+    """그룹(ring) 순서 배포 (S5): 앞 그룹 실패율이 기준 이하일 때만 다음 그룹으로 (PKG-3)"""
+    __tablename__ = "rollouts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    package_id = Column(Integer, ForeignKey("software_packages.id", ondelete="CASCADE"), index=True)
+    rings_json = Column(Text, default="[]")  # 진행 순서
+    stage = Column(Integer, default=0)  # 현재 단계 (rings 인덱스)
+    # scheduled | running | paused | halted(실패율 초과 자동 중단) | stopped(관리자 중지) | done
+    state = Column(String(12), default="scheduled", index=True)
+    start_at = Column(Float, nullable=True)
+    stage_started_at = Column(Float, nullable=True)
+    fail_pct = Column(Integer, default=10)  # 실패율 기준 %
+    retry_max = Column(Integer, default=1)  # 실패한 PC 자동 재시도 횟수
+    stage_wait_h = Column(Integer, default=24)  # 꺼진 PC를 기다리는 최대 시간 (지나면 도달한 PC만으로 판정)
+    note = Column(String(200), default="")
+    msg = Column(String(300), default="")  # 마지막 판정·중단 사유
+    created_by = Column(String(64), default="")
+    created_at = Column(Float, default=time.time)
+    updated_at = Column(Float, default=time.time)

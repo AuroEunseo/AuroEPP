@@ -404,6 +404,11 @@ def _dt(ts) -> str:
 @router.get("/api/hardware/export.xlsx", dependencies=ADMIN_DEPS)
 def export(db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
     items, missing = _assets(db)
+    from . import auth_ext
+    allow = auth_ext.allowed_mids(db, actor)  # v3.0 P6 운영자 관리 범위 (파일 응답은 미들웨어가 거르지 않음)
+    if allow is not None:
+        items = [x for x in items if x["machine_id"] in allow]
+        missing = [a for a in missing if a.machine_id in allow]
     sheet1 = {"name": "자산 대장", "widths": [16, 12, 14, 22, 16, 26, 22, 20, 34, 8, 9, 26, 10, 8, 12, 12, 16, 14, 30, 17],
               "header": ["PC 이름", "그룹(링)", "IP", "자산 키(메인보드 S/N)", "제조사", "모델", "BIOS", "메인보드",
                          "CPU", "코어", "RAM(GB)", "디스크", "디스크 상태", "TPM", "Secure Boot", "BitLocker",
@@ -418,14 +423,15 @@ def export(db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
               "header": ["제조사", "모델", "대수", "BIOS 버전 분포", "디스크 경고", "Win11 가능·사용"],
               "rows": [[e["mfr"], e["model"], e["count"], ", ".join(f"{b['ver']} ×{b['count']}" for b in e["bios"]),
                         e["warn"], e["w11_ready"]] for e in models]}
-    dk = disks(db)["items"]
+    dk = [d for d in disks(db)["items"] if allow is None or d["machine_id"] in allow]
     sheet3 = {"name": "디스크 건강", "widths": [16, 30, 22, 8, 8, 8, 10, 9, 9, 10, 8, 40],
               "header": ["PC 이름", "모델", "시리얼", "종류", "버스", "GB", "상태", "마모율(%)", "온도(℃)",
                          "사용 시간(h)", "오류", "사유"],
               "rows": [[d["hostname"], d["model"], d["serial"], d["media"], d["bus"], d["gb"],
                         STATUS_LABEL.get(d["status"], ""), d["wear"], d["temp"], d["hours"], d["errors"], d["why"]]
                        for d in dk]}
-    ch = db.query(HwChange).order_by(HwChange.id.desc()).limit(2000).all()
+    ch = [c for c in db.query(HwChange).order_by(HwChange.id.desc()).limit(2000).all()
+          if allow is None or c.machine_id in allow]
     sheet4 = {"name": "변경 이력", "widths": [17, 16, 10, 40, 40, 12, 17, 24],
               "header": ["감지 시각", "PC 이름", "구분", "이전", "이후", "확인자", "확인 시각", "메모"],
               "rows": [[_dt(c.detected_at), c.hostname, KIND_LABEL.get(c.kind, c.kind), c.before, c.after,

@@ -1,18 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Download, Edit3, Inbox, Package, RefreshCw, Search, ShieldCheck, Trash2, Upload, X } from 'lucide-react';
+import { Check, Download, Edit3, Inbox, Layers, Package, RefreshCw, Search, ShieldCheck, Terminal, Trash2, Upload, X } from 'lucide-react';
 import { apiFetch, errorMessage, getSessionToken } from '../api';
 import { useConsole } from '../context/ConsoleContext';
 import { Deployment, PackageStatusRow, SoftwarePackage } from '../types';
 import { IconChange, PackageForm, PackageMeta, metaFromFilename, metaFromPackage } from '../components/programs/PackageForm';
 import { PackageIcon } from '../components/programs/PackageIcon';
 import { DeploymentBadge, isActiveDeployment } from '../components/programs/DeploymentBadge';
+import { RolloutDialog, RolloutsPanel } from '../components/programs/RolloutsPanel';
+import { VersionHistory } from '../components/programs/VersionHistory';
 
 interface UploadResult {
   upload_id: string;
   filename: string;
   size: number;
   sha256: string;
-  kind: 'msi' | 'exe';
+  kind: 'msi' | 'exe' | 'script';
   sig_status?: string;
   sig_label?: string;
   sig_signer?: string;
@@ -68,7 +70,7 @@ async function applyIcon(pid: number, icon: IconChange) {
   }
 }
 
-type Filter = 'all' | 'installed' | 'missing' | 'active' | 'failed';
+type Filter = 'all' | 'installed' | 'missing' | 'update' | 'active' | 'failed';
 
 /** 프로그램 관리: 사내 공용 프로그램 업로드·목록·PC별 설치/삭제 */
 export const ProgramsPage: React.FC = () => {
@@ -91,6 +93,8 @@ export const ProgramsPage: React.FC = () => {
   const [rows, setRows] = useState<PackageStatusRow[]>([]);
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState<Filter>('all');
+  const [rolloutFor, setRolloutFor] = useState<SoftwarePackage | null>(null);
+  const [rev, setRev] = useState(0);
 
   const loadList = useCallback(async () => {
     try {
@@ -139,7 +143,7 @@ export const ProgramsPage: React.FC = () => {
 
   const onPickFile = async (file: File | undefined) => {
     if (!file) return;
-    if (!/\.(msi|exe)$/i.test(file.name)) return alert('설치 파일은 .msi 또는 .exe 만 올릴 수 있습니다.');
+    if (!/\.(msi|exe|ps1|cmd|bat)$/i.test(file.name)) return alert('설치 파일은 .msi · .exe, 스크립트는 .ps1 · .cmd · .bat 만 올릴 수 있습니다.');
     setUploaded(null);
     setUploadPct(0);
     try {
@@ -274,6 +278,7 @@ export const ProgramsPage: React.FC = () => {
       rows.filter((r) => {
         if (filter === 'installed') return r.installed;
         if (filter === 'missing') return !r.installed;
+        if (filter === 'update') return r.state === 'update';
         if (filter === 'active') return isActiveDeployment(r.deployment);
         if (filter === 'failed') return r.deployment?.status === 'failed';
         return true;
@@ -296,8 +301,8 @@ export const ProgramsPage: React.FC = () => {
         <div>
           <h2 className="page-title">프로그램 관리</h2>
           <p className="page-desc">
-            사내 공용 프로그램을 올려 두고, 선택한 PC에 백그라운드로 설치·삭제합니다. 에이전트는 서버 서명을 확인한 명령만 실행하고,
-            받은 파일의 SHA-256 이 등록된 파일과 같을 때만 설치합니다.
+            사내 공용 프로그램·스크립트를 올려 두고, 선택한 PC에 백그라운드로 설치·삭제·실행하거나 그룹 순서대로 단계 배포합니다. 에이전트는
+            서버 서명을 확인한 명령만 실행하고, 받은 파일의 SHA-256 이 등록된 파일과 같을 때만 설치합니다 (끊긴 다운로드는 이어받기).
             {keyId && <span className="mono" style={{ marginLeft: 6, fontSize: 11 }}>(서명 키 {keyId}…)</span>}
           </p>
         </div>
@@ -307,8 +312,8 @@ export const ProgramsPage: React.FC = () => {
           </button>
           {isAdmin && (
             <label className="btn btn-primary" style={{ cursor: 'pointer' }}>
-              <Upload size={14} /> 설치 파일 업로드
-              <input type="file" accept=".msi,.exe" style={{ display: 'none' }} onChange={(e) => onPickFile(e.target.files?.[0])} />
+              <Upload size={14} /> 설치 파일·스크립트 업로드
+              <input type="file" accept=".msi,.exe,.ps1,.cmd,.bat" style={{ display: 'none' }} onChange={(e) => onPickFile(e.target.files?.[0])} />
             </label>
           )}
         </div>
@@ -392,6 +397,7 @@ export const ProgramsPage: React.FC = () => {
           </div>
           <PackageForm
             kind={uploaded.kind}
+            packages={pkgs}
             initial={metaFromFilename(uploaded.filename)}
             submitLabel="프로그램 등록"
             busy={saving}
@@ -409,7 +415,8 @@ export const ProgramsPage: React.FC = () => {
             </h3>
           </div>
           <PackageForm
-            kind={editing.kind}
+            kind={editing.kind as 'msi' | 'exe' | 'script'}
+            packages={pkgs}
             pkg={editing}
             initial={metaFromPackage(editing)}
             submitLabel="수정 저장"
@@ -478,13 +485,21 @@ export const ProgramsPage: React.FC = () => {
                       </div>
                     </td>
                     <td className="mono" style={{ fontSize: 12 }}>
-                      {p.kind.toUpperCase()} · {fmtSize(p.size)}
+                      {p.kind === 'script' ? <span className="badge badge-warn"><Terminal size={10} /> 스크립트 {p.script_type?.toUpperCase()}</span> : p.kind.toUpperCase()} · {fmtSize(p.size)}
+                      {p.detect_type && p.detect_type !== 'name' && p.detect_type !== 'none' && (
+                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>감지: {p.detect_label}</div>
+                      )}
+                      {!!p.prereq_ids?.length && (
+                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                          선행: {p.prereq_ids.map((i) => pkgs.find((x) => x.id === i)?.name || `#${i}`).join(', ')}
+                        </div>
+                      )}
                     </td>
                     <td className="mono" style={{ fontSize: 11.5, maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={p.install_args}>
                       {p.kind === 'msi' ? `/qn ${p.install_args}` : p.install_args || '-'}
                     </td>
-                    <td onClick={(e) => e.stopPropagation()} style={{ whiteSpace: 'nowrap' }}>
-                      <label
+                    <td onClick={(e) => p.kind !== 'script' && e.stopPropagation()} style={{ whiteSpace: 'nowrap' }}>
+                      {p.kind === 'script' ? <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>- (관리자 전용)</span> : <label
                         style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: isAdmin ? 'pointer' : 'default' }}
                         title={isAdmin ? '에이전트 프로그램 설치 화면에 공개' : '관리자만 변경할 수 있습니다'}
                       >
@@ -494,9 +509,12 @@ export const ProgramsPage: React.FC = () => {
                         ) : (
                           <span style={{ color: 'var(--text-muted)' }}>비공개</span>
                         )}
-                      </label>
+                      </label>}
                     </td>
-                    <td className="mono">{p.installed_count ?? 0}대</td>
+                    <td className="mono">
+                      {p.kind === 'script' ? '-' : `${p.installed_count ?? 0}대`}
+                      {!!p.update_count && <div style={{ fontSize: 11, color: '#d97706' }}>업데이트 가능 {p.update_count}</div>}
+                    </td>
                     <td className="mono">
                       {p.active_count ?? 0} / <span style={{ color: p.failed_count ? '#f43f5e' : undefined }}>{p.failed_count ?? 0}</span>
                       {!!p.requested_count && <div style={{ fontSize: 11, color: '#fbbf24' }}>승인 대기 {p.requested_count}</div>}
@@ -538,16 +556,30 @@ export const ProgramsPage: React.FC = () => {
                 {selected.name} {selected.version} — PC별 현황
               </span>
             </h3>
-            <button className="btn btn-ghost" style={{ padding: 6 }} onClick={() => setSelId(null)}>
-              <X size={14} />
-            </button>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {(isAdmin || selected.kind !== 'script') && (
+                <button className="btn btn-ghost" onClick={() => setRolloutFor(rolloutFor ? null : selected)}>
+                  <Layers size={13} /> 단계 배포
+                </button>
+              )}
+              <button className="btn btn-ghost" style={{ padding: 6 }} onClick={() => setSelId(null)}>
+                <X size={14} />
+              </button>
+            </div>
           </div>
+          <VersionHistory packageId={selected.id} refreshKey={rev} onSelect={(id) => setSelId(id)} />
+          {rolloutFor && rolloutFor.id === selected.id && (
+            <RolloutDialog pkg={selected} rings={rings} onCancel={() => setRolloutFor(null)}
+              onDone={() => { setRolloutFor(null); setRev((x) => x + 1); showToast('✓ 단계 배포를 시작했습니다.'); loadStatus(); }} />
+          )}
+          <RolloutsPanel packageId={selected.id} refreshKey={rev} showToast={showToast} />
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 10 }}>
             <select className="select-dark" value={filter} onChange={(e) => setFilter(e.target.value as Filter)}>
               <option value="all">전체 PC ({rows.length})</option>
               <option value="installed">설치됨 ({rows.filter((r) => r.installed).length})</option>
               <option value="missing">미설치 ({rows.filter((r) => !r.installed).length})</option>
+              <option value="update">업데이트 가능 ({rows.filter((r) => r.state === 'update').length})</option>
               <option value="active">진행 중 ({rows.filter((r) => isActiveDeployment(r.deployment)).length})</option>
               <option value="failed">실패 ({rows.filter((r) => r.deployment?.status === 'failed').length})</option>
             </select>
@@ -567,12 +599,14 @@ export const ProgramsPage: React.FC = () => {
               ))}
             </select>
             <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
-              <button className="btn btn-emerald" disabled={!checked.size} onClick={() => deploy('install')}>
-                <Download size={13} /> 선택 PC에 설치 ({checked.size})
+              <button className="btn btn-emerald" disabled={!checked.size || (selected.kind === 'script' && !isAdmin)} onClick={() => deploy('install')}>
+                {selected.kind === 'script' ? <Terminal size={13} /> : <Download size={13} />} 선택 PC에 {selected.kind === 'script' ? '실행' : '설치'} ({checked.size})
               </button>
-              <button className="btn btn-rose" disabled={!checked.size} onClick={() => deploy('uninstall')}>
-                <Trash2 size={13} /> 선택 PC에서 삭제
-              </button>
+              {selected.kind !== 'script' && (
+                <button className="btn btn-rose" disabled={!checked.size} onClick={() => deploy('uninstall')}>
+                  <Trash2 size={13} /> 선택 PC에서 삭제
+                </button>
+              )}
             </div>
           </div>
 
@@ -589,7 +623,7 @@ export const ProgramsPage: React.FC = () => {
                   </th>
                   <th>PC</th>
                   <th>배포 그룹</th>
-                  <th>설치 여부</th>
+                  <th>{selected.kind === 'script' ? '에이전트' : '설치 여부'}</th>
                   <th>최근 요청</th>
                   <th>결과 메시지</th>
                   <th />
@@ -618,20 +652,30 @@ export const ProgramsPage: React.FC = () => {
                       </td>
                       <td className="mono">{r.ring}</td>
                       <td>
-                        {r.installed ? (
+                        {selected.kind === 'script' ? (
+                          <span className={`badge ${r.p6 ? '' : 'badge-warn'}`}>{r.agent_ver || '-'}{r.p6 ? '' : ' (1.9 필요)'}</span>
+                        ) : r.state === 'update' ? (
+                          <span className="badge badge-warn">업데이트 가능 {r.installed_version}</span>
+                        ) : r.installed ? (
                           <span className="badge badge-ok">설치됨 {r.installed_version}</span>
                         ) : (
                           <span className="badge">미설치</span>
                         )}
-                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 3 }}>목록 확인 {fmtTs(r.software_ts)}</div>
+                        {selected.kind !== 'script' && <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 3 }}>목록 확인 {fmtTs(r.software_ts)}</div>}
                       </td>
                       <td>
-                        <DeploymentBadge d={d} />
+                        <DeploymentBadge d={d} script={selected.kind === 'script'} />
                         {d && <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 3 }}>{fmtTs(d.updated_at)} · {d.requested_by}</div>}
                       </td>
                       <td style={{ fontSize: 12, maxWidth: 320, color: d?.status === 'failed' ? '#f43f5e' : 'var(--text-secondary)' }}>
                         {d?.message}
                         {d?.exit_code != null && <span className="mono"> (종료 코드 {d.exit_code})</span>}
+                        {!!d?.output && (
+                          <details className="script-output">
+                            <summary>출력 보기 (끝 {Math.ceil(d.output.length / 1024)}KB)</summary>
+                            <pre>{d.output}</pre>
+                          </details>
+                        )}
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         {d?.status === 'requested' && (
@@ -644,7 +688,7 @@ export const ProgramsPage: React.FC = () => {
                             </button>
                           </>
                         )}
-                        {d?.status === 'queued' && (
+                        {(d?.status === 'queued' || d?.status === 'waiting') && (
                           <button className="btn btn-ghost" style={{ padding: '3px 8px', fontSize: 11 }} onClick={() => cancel(d.id)}>
                             <X size={11} /> 대기 취소
                           </button>

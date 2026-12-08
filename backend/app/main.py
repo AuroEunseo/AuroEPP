@@ -18,7 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, control_seq, drivers, hardware, packages, reg, reg_rules, usb, wu
+from . import accounts, auth_ext, control_seq, drivers, hardware, packages, reg, reg_rules, rollouts, usb, wu
 from .guards import RequestGuardMiddleware
 from .catalog_sync import sync_catalog_database
 from .database import BASE_DIR, SessionLocal, get_db, secure_data_dir
@@ -384,6 +384,7 @@ def _presence_worker():
                     notify_agent_realtime(mid, "policy")
         except Exception:
             pass
+        rollouts.tick_safe()  # v3.0 P6 단계 배포: 일정 시작 · 단계 판정 · 재시도 (30초마다)
 
 
 _DATA_DIR_WARNING = ""
@@ -514,6 +515,7 @@ async def lifespan(_: FastAPI):
     _DATA_DIR_WARNING = secure_data_dir()
     _SIGNING_KEY_EXISTED = os.path.exists(packages.SIGNING_KEY_FILE)
     accounts.init_accounts_db()
+    auth_ext.init_db()  # v3.0 P6: 2단계 인증 · 운영자 관리 범위 (계정 DB)
     threading.Thread(target=_startup_sequence, daemon=True).start()
     threading.Thread(target=_periodic_worker, daemon=True).start()
     threading.Thread(target=_presence_worker, daemon=True).start()
@@ -563,6 +565,8 @@ async def security_headers(request: Request, call_next):
         resp.headers.setdefault("strict-transport-security", "max-age=31536000")
     return resp
 
+# v3.0 P6 운영자 관리 범위(C7): 범위 밖 PC 요청은 404, 응답 목록에서 제외
+app.add_middleware(auth_ext.ScopeMiddleware)
 # 본문 크기 상한·Range 제거·정적 경로 방어 (가장 바깥에서 먼저 실행되도록 마지막에 등록)
 app.add_middleware(RequestGuardMiddleware)
 
@@ -573,6 +577,8 @@ app.include_router(reg.router)
 app.include_router(usb.router)
 app.include_router(drivers.router)
 app.include_router(hardware.router)
+app.include_router(rollouts.router)
+app.include_router(auth_ext.router)
 
 
 # ==========================================
@@ -942,6 +948,8 @@ def agent_checkin(
     if req.software is not None:
         agent.software_json = json.dumps(req.software[:3000], ensure_ascii=False)
         agent.software_ts = now
+    if req.pkg_detect is not None:
+        packages.ingest_detect(agent, req.pkg_detect)  # v3.0 P6 감지 규칙(파일·레지스트리) 결과
 
     serial = (req.board_serial or "").strip()[:128]
     if serial and serial.upper() not in BOARD_SERIAL_PLACEHOLDERS:
@@ -1130,6 +1138,7 @@ def agent_checkin(
         "urules": urules_out, "mwin": wu.window_for(db, agent.ring),
         "usb": usb_out,
         "dpins": dpins_out,
+        "pdet": packages.control_detects(db),  # v3.0 P6 에이전트가 평가할 감지 규칙
         "commands": commands_out,
         "security_log_mb": SERVER_CONFIG.get("security_log_mb", 128),
     }
@@ -1228,10 +1237,15 @@ def login(req: LoginRequest, request: Request):
             msg = f"{msg} (남은 시간 약 {m}분 {sec:02d}초)"
         raise HTTPException(status_code=401, detail=msg)
     username = accounts.canonical_username(req.username)
+    if auth_ext.totp_enabled(username):
+        # v3.0 P6 (C6): 2단계 인증을 등록한 계정은 인증 코드까지 맞아야 세션 발급
+        return {"mfa_required": True, "mfa_token": auth_ext.start_mfa(username, ip, must_change), "username": username}
     token = accounts.create_session(username, ip)
     _trigger_initial_scan()
     user = accounts.get_session_user(token) or {}
-    return {"token": token, "username": username, "must_change": must_change, "role": user.get("role", "operator")}
+    role = user.get("role", "operator")
+    return {"token": token, "username": username, "must_change": must_change, "role": role,
+            "totp_setup": role == "admin" and auth_ext.admin_required()}
 
 
 @app.post("/api/auth/logout")
@@ -1243,7 +1257,8 @@ def logout(request: Request, user: dict = Depends(current_admin)):
 
 @app.get("/api/auth/me")
 def me(user: dict = Depends(current_admin)):
-    return {"username": user["username"], "must_change": user["must_change"], "role": user.get("role", "operator")}
+    return {"username": user["username"], "must_change": user["must_change"], "role": user.get("role", "operator"),
+            "totp": user.get("totp", False), "totp_setup": user.get("totp_setup", False), "scope": user.get("scope")}
 
 
 @app.post("/api/auth/password")
@@ -1381,7 +1396,7 @@ def _account_audit(actor: dict, request: Request, action: str, ok: bool, detail:
 
 @app.get("/api/accounts", dependencies=ACCOUNT_DEPS)
 def list_accounts(_: dict = Depends(require_admin_role)):
-    return accounts.list_accounts()
+    return auth_ext.decorate_accounts(accounts.list_accounts())  # + 2단계 인증 · 관리 범위 (v3.0 P6)
 
 
 @app.post("/api/accounts", dependencies=ACCOUNT_DEPS)
@@ -1403,6 +1418,7 @@ def delete_account(username: str, request: Request, actor: dict = Depends(requir
     _account_audit(actor, request, "account_delete", ok, username[:32] + ("" if ok else f": {msg}"))
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
+    auth_ext.purge_user(username)
     with SessionLocal() as db:
         notify_console(db, "warn", "security", f"콘솔 계정 삭제: {username}", f"{actor['username']} 님이 삭제했습니다.")
         db.commit()

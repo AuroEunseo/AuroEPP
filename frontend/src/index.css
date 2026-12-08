@@ -885,3 +885,24 @@ a.link:hover { text-decoration: underline; }
 .hw-kv { display: grid; grid-template-columns: 64px 1fr; gap: 5px 10px; font-size: 12px; align-items: center; }
 .hw-kv > span:nth-child(odd) { color: var(--text-secondary); }
 .hw-kv b { font-weight: 600; }
+
+/* v3.0 P6 단계 배포 · 버전 이력 · 스크립트 출력 */
+.rollout-order { display: flex; flex-wrap: wrap; gap: 6px; }
+.rollout-step { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border-focus); }
+.rollout-step b { color: var(--accent-text); }
+.rollout-step button { background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 10px; padding: 0 2px; }
+.rollout-step button:disabled { opacity: .3; cursor: default; }
+.rollout-card { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border-subtle); background: var(--bg-subcard); margin-bottom: 12px; font-size: 12.5px; }
+.rollout-stages { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin-top: 8px; }
+.rollout-stage { padding: 8px; border-radius: 8px; border: 1px solid var(--border-subtle); }
+.rollout-stage.current { border-color: var(--accent-primary); }
+.rollout-stage.halted { border-color: #f43f5e; }
+.rollout-stage.next { opacity: .6; }
+.rollout-stage .rs-head { font-size: 12.5px; margin-bottom: 5px; }
+.rollout-stage .rs-head b { color: var(--accent-text); margin-right: 4px; }
+.rs-bar { display: flex; height: 6px; border-radius: 3px; background: var(--border-subtle); overflow: hidden; margin-bottom: 4px; }
+.rs-bar i { display: block; height: 100%; }
+.version-history { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; }
+.script-output summary { cursor: pointer; font-size: 11.5px; color: var(--accent-text); margin-top: 4px; }
+.script-output pre { max-height: 220px; overflow: auto; font-size: 11px; background: var(--bg-subcard); padding: 8px; border-radius: 6px; white-space: pre-wrap; word-break: break-all; }
+.totp-qr { width: 180px; height: 180px; background: #fff; border-radius: 8px; padding: 4px; }

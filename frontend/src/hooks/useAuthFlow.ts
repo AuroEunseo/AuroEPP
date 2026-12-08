@@ -13,10 +13,12 @@ export function useAuthFlow() {
   const [username, setUsername] = useState(getSessionUser());
   const [role, setRole] = useState<Role>('');
   const [forcePwChange, setForcePwChange] = useState(false);
+  const [forceTotp, setForceTotp] = useState(false);
 
   const goLogin = useCallback(() => {
     clearSession();
     setForcePwChange(false);
+    setForceTotp(false);
     setPhase('login');
   }, []);
 
@@ -32,6 +34,7 @@ export function useAuthFlow() {
   const onLoggedIn = useCallback((u: string) => {
     setUsername(u);
     setForcePwChange(false);
+    setForceTotp(false);
     setPhase('loading');
   }, []);
 
@@ -42,6 +45,9 @@ export function useAuthFlow() {
       if (e?.message === 'UNAUTHORIZED') goLogin();
       else if (e?.message === 'PASSWORD_CHANGE_REQUIRED') {
         setForcePwChange(true);
+        setPhase('login');
+      } else if (e?.message === 'TOTP_SETUP_REQUIRED') {
+        setForceTotp(true);
         setPhase('login');
       } else if (e?.message === 'NOT_READY') setPhase('loading');
     },
@@ -56,5 +62,5 @@ export function useAuthFlow() {
       .catch(() => setRole(''));
   }, [phase, username]);
 
-  return { phase, username, role, forcePwChange, goLogin, logout, onLoggedIn, onStartupReady, handleApiError };
+  return { phase, username, role, forcePwChange, forceTotp, goLogin, logout, onLoggedIn, onStartupReady, handleApiError };
 }

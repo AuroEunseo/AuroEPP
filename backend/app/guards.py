@@ -9,11 +9,13 @@
 
 2) 정적 파일 보호 (Starlette 알려진 취약점 완화 — 업그레이드와 별개로 유지)
    - Range 헤더 제거: 여러 구간 요청의 처리 시간이 급증하는 문제(PYSEC-2026-1942). 콘솔 화면 파일은
-     부분 요청이 필요 없고, 에이전트 설치 파일 다운로드도 Range 를 쓰지 않는다.
+     부분 요청이 필요 없다. 예외: 에이전트 설치 파일 다운로드(/api/agent/packages/{id}/file)의 한 구간 요청은
+     이어받기(v3.0 P6, PKG-1)를 위해 남기고, packages.py 가 직접 처리한다.
    - /assets 경로에 역슬래시·콜론·연속 슬래시가 있으면 거부: Windows 에서 UNC 경로(\\\\서버\\공유)를
      해석하며 외부 SMB 접속·NTLM 유출로 이어지는 문제(PYSEC-2026-2281).
 """
 import json
+import re
 from urllib.parse import unquote
 
 KB = 1024
@@ -24,7 +26,10 @@ CHECKIN_LIMIT = 8 * MB
 DEFAULT_LIMIT = 2 * MB
 
 # 로그인 없이 호출되는 POST 입구
-UNAUTH_PATHS = ("/api/auth/login", "/api/agents/register")
+UNAUTH_PATHS = ("/api/auth/login", "/api/auth/login/totp", "/api/agents/register")
+# v3.0 P6 이어받기(PKG-1): Range 는 에이전트 설치 파일 다운로드 경로에서만, 한 구간(bytes=N- 또는 N-M)만 허용
+RANGE_PATH = re.compile(r"^/api/agent/packages/\d+/file$")
+RANGE_VALUE = re.compile(rb"^\s*bytes=\d{1,15}-\d{0,15}\s*$")
 # 본문을 스트리밍으로 따로 검사하는 경로 (packages.py)
 UNLIMITED_PREFIXES = ("/api/packages/upload",)
 
@@ -70,8 +75,10 @@ class RequestGuardMiddleware:
         path = scope.get("path", "")
         if bad_static_path(path):
             return await _reply(send, 400, "잘못된 경로입니다.")
-        # Range 헤더 제거 (정적 파일·다운로드 모두 전체 응답으로 처리)
-        headers = [(k, v) for k, v in scope.get("headers", []) if k.lower() != b"range"]
+        # Range 헤더 제거 (정적 파일은 전체 응답). 설치 파일 다운로드 경로의 한 구간 요청만 남긴다 (PKG-1)
+        keep_range = bool(RANGE_PATH.match(path))
+        headers = [(k, v) for k, v in scope.get("headers", [])
+                   if k.lower() != b"range" or (keep_range and RANGE_VALUE.match(v))]
         if len(headers) != len(scope.get("headers", [])):
             scope = dict(scope, headers=headers)
 

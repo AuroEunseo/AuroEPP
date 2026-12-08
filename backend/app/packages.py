@@ -28,7 +28,7 @@ import urllib.parse
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
@@ -44,19 +44,29 @@ from .settings import DEPLOY_KEEP_DAYS, PACKAGE_MAX_BYTES, SERVER_CONFIG
 PACKAGE_DIR = os.path.join(BASE_DIR, "packages")
 UPLOAD_DIR = os.path.join(PACKAGE_DIR, "_uploads")
 SIGNING_KEY_FILE = os.path.join(BASE_DIR, "signing.key")
-ALLOWED_EXT = {".msi": "msi", ".exe": "exe", ".zip": "driver"}  # zip = INF 드라이버 묶음 (v3.0 P4)
+ALLOWED_EXT = {".msi": "msi", ".exe": "exe", ".zip": "driver",  # zip = INF 드라이버 묶음 (v3.0 P4)
+               ".ps1": "script", ".cmd": "script", ".bat": "script"}  # 스크립트 (v3.0 P6, 관리자 전용)
+SCRIPT_MAX_BYTES = 1024 * 1024
+P6_MIN_AGENT = (1, 9, 0)  # 감지 규칙·이어받기·스크립트 (v3.0 P6)
+DETECT_TYPES = ("name", "msi", "file", "reg", "none")
+DETECT_LABEL = {"name": "표시 이름", "msi": "MSI ProductCode", "file": "파일 버전", "reg": "레지스트리 값", "none": "감지 안 함"}
+GUID_RE = re.compile(r"^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$")
+FILE_RE = re.compile(r"^(%(ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|SystemRoot|windir|ProgramData|CommonProgramFiles)%|[A-Za-z]:)\\[^<>\"|?*\x00-\x1f]{1,250}$", re.I)
+REG_RE = re.compile(r"^HKLM\\[^|\x00-\x1f]{1,250}\|[^|\x00-\x1f]{0,100}$", re.I)
+MAX_DL = int(SERVER_CONFIG.get("max_concurrent_downloads", 20) or 20)  # 동시 다운로드 (S3)
+DL_IDLE_SEC = 120  # 이 시간 동안 데이터를 보내지 않은 다운로드는 끝난 것으로 본다
 ICON_DIR = os.path.join(PACKAGE_DIR, "icons")
 ICON_MAX_BYTES = 128 * 1024
 ICON_TYPES = {b"\x89PNG\r\n\x1a\n": ("png", "image/png"), b"\x00\x00\x01\x00": ("ico", "image/x-icon")}
 ACTIVE_STATES = ("queued", "sent", "downloading", "installing", "uninstalling")  # 설치 파일 다운로드 허용 상태
-BUSY_STATES = ACTIVE_STATES + ("requested",)  # 같은 PC·프로그램에 새 요청을 받지 않는 상태
+BUSY_STATES = ACTIVE_STATES + ("requested", "waiting")  # 같은 PC·프로그램에 새 요청을 받지 않는 상태
 TERMINAL_STATES = ("success", "failed", "cancelled", "rejected")
 SELF_PREFIX = "셀프 설치"
 SELF_RATE_PER_HOUR = 20  # PC 1대가 1시간에 보낼 수 있는 셀프 설치 요청 수
 # 설치 센터(요청한 PC 자신)에 보여줄 이름: 요청한 PC는 켜져 있으므로 'PC 꺼짐' 대신 준비 중으로 표시
 SELF_LABEL = {"queued": "설치 준비 중", "sent": "설치 준비 중"}
 STATUS_LABEL = {
-    "requested": "승인 대기", "rejected": "거절됨",
+    "requested": "승인 대기", "rejected": "거절됨", "waiting": "선행 프로그램 대기",
     "queued": "대기 (PC 꺼짐)", "sent": "전달됨", "downloading": "다운로드 중", "installing": "설치 중",
     "uninstalling": "삭제 중", "success": "완료", "failed": "실패", "cancelled": "취소됨",
 }
@@ -69,6 +79,24 @@ def _main():
     from . import main as m
 
     return m
+
+
+def _agent_ver(v: str) -> tuple:
+    out = []
+    for part in str(v or "").split(".")[:3]:
+        out.append(int(re.sub(r"\D.*$", "", part) or 0) if part else 0)
+    return tuple(out + [0] * (3 - len(out)))
+
+
+def supports_p6(a: Agent) -> bool:
+    return _agent_ver(a.agent_ver) >= P6_MIN_AGENT
+
+
+def prereq_ids(p: SoftwarePackage) -> list[int]:
+    try:
+        return [int(x) for x in json.loads(p.prereq_json or "[]")][:5]
+    except (ValueError, TypeError):
+        return []
 
 
 # ==========================================================
@@ -170,10 +198,15 @@ async def upload_package_file(
         os.remove(path)
         raise HTTPException(status_code=400, detail="빈 파일입니다.")
     kind = ALLOWED_EXT[ext]
+    if kind == "script" and size > SCRIPT_MAX_BYTES:
+        os.remove(path)
+        raise HTTPException(status_code=413, detail=f"스크립트는 {SCRIPT_MAX_BYTES // 1024}KB 이하만 올릴 수 있습니다.")
     problem = filecheck.check_format(path, kind)
     sig_status, signer, av = "", "", ""
     drv = None
-    if not problem and kind == "driver":
+    if not problem and kind == "script":
+        sig_status, signer = "", ""  # 스크립트는 관리자 전용·서명 명령으로만 실행 (PKG-2). 코드 서명 검사 대상 아님
+    elif not problem and kind == "driver":
         # 드라이버: INF 정보 + 모든 카탈로그(.cat) 서명. 서명이 없거나 손상된 묶음은 설정과 관계없이 거부 (DRV-1)
         drv = await run_in_threadpool(filecheck.driver_meta, path)
         sig_status, signer = drv["sig_status"], drv["sig_signer"]
@@ -219,6 +252,7 @@ async def upload_package_file(
 # 설치 여부 확인 (에이전트가 보고한 '프로그램 추가/제거' 목록과 비교)
 # ==========================================================
 def detect(pkg: SoftwarePackage, software: list[dict]) -> tuple[bool, str]:
+    """표시 이름(부분 일치) 기준 — 감지 규칙이 없거나 PC가 규칙 결과를 보고하지 않은 경우의 기본값"""
     key = (pkg.detect_name or pkg.name or "").strip().lower()
     if not key:
         return False, ""
@@ -226,6 +260,63 @@ def detect(pkg: SoftwarePackage, software: list[dict]) -> tuple[bool, str]:
         if key in str(s.get("name", "")).lower():
             return True, str(s.get("version", ""))
     return False, ""
+
+
+def _pkg_detect(agent: Agent) -> dict:
+    try:
+        d = json.loads(agent.pkg_detect_json or "{}")
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+def detect_on(p: SoftwarePackage, agent: Agent, software: list[dict] | None = None) -> tuple[bool, str, str]:
+    """감지 규칙(S2)으로 설치 여부 (설치됨, 버전, 근거). 규칙 결과가 없는 PC(구버전 등)는 표시 이름으로"""
+    software = _software(agent) if software is None else software
+    t = p.detect_type or "name"
+    if t == "msi" and p.detect_value:
+        if any("product_code" in s for s in software):  # 에이전트 1.9+ 만 ProductCode 를 보고
+            code = p.detect_value.upper()
+            for s in software:
+                if str(s.get("product_code") or "").upper() == code:
+                    return True, str(s.get("version", "")), "msi"
+            return False, "", "msi"
+    elif t in ("file", "reg"):
+        r = _pkg_detect(agent).get(str(p.id))
+        if isinstance(r, list) and len(r) == 2:
+            return bool(r[0]), str(r[1] or ""), t
+    elif t == "none":
+        return False, "", "none"
+    ok, ver = detect(p, software)
+    return ok, ver, "name"
+
+
+def install_state(p: SoftwarePackage, agent: Agent, software: list[dict] | None = None) -> tuple[str, str]:
+    """(none | installed | update, 설치 버전) — 설치된 버전이 등록 버전보다 낮으면 update (업그레이드 판정)"""
+    ok, ver, _ = detect_on(p, agent, software)
+    if not ok:
+        return "none", ver
+    if ver and p.version and _ver_tuple(ver) < _ver_tuple(p.version):
+        return "update", ver
+    return "installed", ver
+
+
+def control_detects(db: Session) -> list[dict]:
+    """에이전트가 직접 평가해야 하는 감지 규칙(파일·레지스트리) — 서명 제어 데이터 pdet"""
+    rows = (db.query(SoftwarePackage).filter(SoftwarePackage.detect_type.in_(("file", "reg")),
+                                             SoftwarePackage.kind != "driver")
+            .order_by(SoftwarePackage.id).limit(200).all())
+    return [{"id": p.id, "t": p.detect_type, "v": p.detect_value} for p in rows if p.detect_value]
+
+
+def ingest_detect(agent: Agent, data: dict | None) -> None:
+    if not isinstance(data, dict):
+        return
+    out = {}
+    for k, v in list(data.items())[:300]:
+        if str(k).isdigit() and isinstance(v, (list, tuple)) and len(v) == 2:
+            out[str(k)] = [bool(v[0]), str(v[1] or "")[:64]]
+    agent.pkg_detect_json = json.dumps(out)
 
 
 def _software(agent: Agent) -> list[dict]:
@@ -245,10 +336,15 @@ def _serialize_pkg(p: SoftwarePackage, agents: list[Agent] | None = None) -> dic
         "has_icon": bool(p.icon_type), "icon_rev": p.icon_rev or 0,
         "sig_status": p.sig_status or "", "sig_label": filecheck.SIG_LABEL.get(p.sig_status or "", ""),
         "sig_signer": p.sig_signer or "", "av_status": p.av_status or "",
+        "detect_type": p.detect_type or "name", "detect_value": p.detect_value or "",
+        "detect_label": DETECT_LABEL.get(p.detect_type or "name", ""), "prereq_ids": prereq_ids(p),
+        "script_type": os.path.splitext(p.filename or "")[1].lower().lstrip(".") if p.kind == "script" else "",
     }
     if agents is not None:
         latest = _latest_deployments(p)
-        d["installed_count"] = sum(1 for a in agents if detect(p, _software(a))[0])
+        states = [install_state(p, a)[0] for a in agents] if p.kind != "script" else []
+        d["installed_count"] = sum(1 for x in states if x != "none")
+        d["update_count"] = sum(1 for x in states if x == "update")
         d["active_count"] = sum(1 for dep in latest.values() if dep.status in ACTIVE_STATES)
         d["failed_count"] = sum(1 for dep in latest.values() if dep.status == "failed")
         d["requested_count"] = sum(1 for dep in latest.values() if dep.status == "requested")
@@ -267,7 +363,8 @@ def _serialize_dep(d: PackageDeployment) -> dict:
         "id": d.id, "package_id": d.package_id, "machine_id": d.machine_id, "action": d.action,
         "status": d.status, "status_label": STATUS_LABEL.get(d.status, d.status), "progress": d.progress,
         "exit_code": d.exit_code, "message": d.message, "requested_by": d.requested_by,
-        "created_at": d.created_at, "updated_at": d.updated_at,
+        "created_at": d.created_at, "updated_at": d.updated_at, "output": d.output or "",
+        "rollout_id": d.rollout_id, "attempt": d.attempt or 1, "after_id": d.after_id,
         "package_name": d.package.name if d.package else "", "package_version": d.package.version if d.package else "",
         "hostname": d.agent.hostname if d.agent else "",
     }
@@ -307,6 +404,46 @@ def _drivers():
     return drivers
 
 
+def _validate_detect(t: str, v: str, kind: str) -> tuple[str, str]:
+    t, v = (t or "name").strip(), (v or "").strip()
+    if t not in DETECT_TYPES:
+        raise HTTPException(status_code=400, detail="감지 규칙 종류가 올바르지 않습니다.")
+    if t == "none" and kind != "script":
+        raise HTTPException(status_code=400, detail="'감지 안 함'은 스크립트에만 쓸 수 있습니다.")
+    if t == "msi" and not GUID_RE.match(v):
+        raise HTTPException(status_code=400, detail="MSI ProductCode 는 {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx} 형식입니다.")
+    if t == "file" and not FILE_RE.match(v):
+        raise HTTPException(status_code=400, detail="파일 경로는 %ProgramFiles%\\... 또는 C:\\... 같은 절대 경로로 입력하세요.")
+    if t == "reg" and not REG_RE.match(v):
+        raise HTTPException(status_code=400, detail="레지스트리 값은 HKLM\\경로|값이름 형식입니다 (HKLM 만 지원).")
+    if t in ("name", "none"):
+        v = ""
+    return t, v[:512]
+
+
+def _validate_prereqs(db: Session, ids: list[int], self_id: int | None) -> list[int]:
+    out = []
+    for pid in dict.fromkeys(int(x) for x in ids or []):
+        if pid == self_id:
+            raise HTTPException(status_code=400, detail="자기 자신을 선행 프로그램으로 지정할 수 없습니다.")
+        q = db.query(SoftwarePackage).filter(SoftwarePackage.id == pid).first()
+        if not q or q.kind not in ("msi", "exe"):
+            raise HTTPException(status_code=400, detail="선행 프로그램은 등록된 MSI·EXE 프로그램만 지정할 수 있습니다.")
+        out.append(pid)
+    if self_id is not None:  # 순환 확인: 선행 프로그램을 따라가다 자기 자신이 나오면 거부
+        seen, stack = set(), list(out)
+        while stack:
+            cur = stack.pop()
+            if cur == self_id:
+                raise HTTPException(status_code=400, detail="선행 프로그램이 서로를 가리킵니다 (순환).")
+            if cur in seen:
+                continue
+            seen.add(cur)
+            q = db.query(SoftwarePackage).filter(SoftwarePackage.id == cur).first()
+            stack.extend(prereq_ids(q) if q else [])
+    return out[:5]
+
+
 def _validate_meta(req) -> None:
     if not (req.name or "").strip():
         raise HTTPException(status_code=400, detail="프로그램 이름을 입력하세요.")
@@ -332,7 +469,13 @@ def create_package(req: PackageCreateRequest, db: Session = Depends(get_db),
     if dup:
         os.remove(up["path"])
         raise HTTPException(status_code=400, detail=f"같은 파일이 이미 '{dup.name} {dup.version}'(으)로 등록되어 있습니다.")
-    stored = f"{up['sha256'][:16]}_{secrets.token_hex(4)}.{up['kind']}"
+    if up["kind"] == "script" and actor.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="스크립트는 관리자만 등록할 수 있습니다.")
+    dt, dv = _validate_detect(req.detect_type if up["kind"] != "script" or req.detect_type != "name" else "none",
+                              req.detect_value, up["kind"])
+    pre = _validate_prereqs(db, req.prereq_ids, None) if up["kind"] in ("msi", "exe") else []
+    ext = os.path.splitext(up["filename"])[1].lower().lstrip(".") if up["kind"] == "script" else up["kind"]
+    stored = f"{up['sha256'][:16]}_{secrets.token_hex(4)}.{ext}"
     os.makedirs(PACKAGE_DIR, exist_ok=True)
     os.replace(up["path"], os.path.join(PACKAGE_DIR, stored))
     now = time.time()
@@ -344,9 +487,12 @@ def create_package(req: PackageCreateRequest, db: Session = Depends(get_db),
         notes=req.notes[:2000], description=req.description.strip()[:500], self_service=bool(req.self_service) and up["kind"] != "driver",
         self_approval=bool(req.self_approval), created_by=actor["username"], created_at=now, updated_at=now,
         sig_status=up.get("sig_status", ""), sig_signer=up.get("sig_signer", ""), av_status=up.get("av_status", ""),
+        detect_type=dt, detect_value=dv, prereq_json=json.dumps(pre),
     )
+    if p.kind == "script":
+        p.self_service = False  # 스크립트는 설치 센터에 공개하지 않음 (관리자 전용, PKG-2)
     db.add(p)
-    what = "드라이버 등록" if p.kind == "driver" else "프로그램 등록"
+    what = {"driver": "드라이버 등록", "script": "스크립트 등록"}.get(p.kind, "프로그램 등록")
     _main().log_event(db, "console", f"{what}: {p.name} {p.version} ({p.filename}, {p.size:,} bytes) by {actor['username']}")
     db.commit()
     return {"ok": True, "id": p.id}
@@ -366,8 +512,12 @@ def update_package(pid: int, req: PackageUpdateRequest, db: Session = Depends(ge
     p.timeout_min = int(req.timeout_min)
     p.notes = req.notes[:2000]
     p.description = req.description.strip()[:500]
-    p.self_service = bool(req.self_service) and p.kind != "driver"  # 드라이버는 설치 센터에 공개하지 않음
+    p.self_service = bool(req.self_service) and p.kind not in ("driver", "script")  # 드라이버·스크립트는 비공개
     p.self_approval = bool(req.self_approval)
+    if p.kind != "driver":
+        p.detect_type, p.detect_value = _validate_detect(req.detect_type, req.detect_value, p.kind)
+    if p.kind in ("msi", "exe"):
+        p.prereq_json = json.dumps(_validate_prereqs(db, req.prereq_ids, p.id))
     p.updated_at = time.time()
     _main().log_event(db, "console", f"프로그램 정보 수정: {p.name} {p.version} by {actor['username']}")
     db.commit()
@@ -405,14 +555,19 @@ def package_status(pid: int, db: Session = Depends(get_db)):
     rows = []
     drv_map = _drivers().installed_versions(db, p) if p.kind == "driver" else None
     for a in db.query(Agent).filter(Agent.status == "active").order_by(Agent.hostname).all():
+        state = ""
         if drv_map is not None:  # 드라이버: 이 버전을 쓰는 장치가 인벤토리에 있는지
             installed, ver = a.machine_id in drv_map, drv_map.get(a.machine_id, "")
+        elif p.kind == "script":
+            installed, ver = False, ""
         else:
-            installed, ver = detect(p, _software(a))
+            state, ver = install_state(p, a)
+            installed = state != "none"
         dep = latest.get(a.machine_id)
         rows.append({
             "machine_id": a.machine_id, "hostname": a.hostname, "ip": a.ip, "ring": a.ring,
-            "online": m.is_online(a), "installed": installed, "installed_version": ver,
+            "online": m.is_online(a), "installed": installed, "installed_version": ver, "state": state,
+            "agent_ver": a.agent_ver or "", "p6": supports_p6(a),
             "software_ts": a.software_ts, "deployment": _serialize_dep(dep) if dep else None,
         })
     return {"package": _serialize_pkg(p), "rows": rows}
@@ -426,6 +581,8 @@ def _issue(db: Session, p: SoftwarePackage, dep: PackageDeployment, now: float) 
         "size": p.size, "install_args": p.install_args, "uninstall_cmd": p.uninstall_cmd,
         "detect_name": p.detect_name, "timeout_min": p.timeout_min, "issued_at": now,
     }
+    if (p.detect_type or "name") != "name":  # v3.0 P6 감지 규칙 (1.8 이하 에이전트는 무시하고 표시 이름 사용)
+        body["detect"] = {"t": p.detect_type, "v": p.detect_value or ""}
     payload = {"deployment_id": dep.id, **sign_payload(body)}
     cmd = AgentCommand(machine_id=dep.machine_id, cmd_type=f"pkg_{dep.action}",
                        payload_json=json.dumps(payload, ensure_ascii=False), created_at=now)
@@ -436,6 +593,66 @@ def _issue(db: Session, p: SoftwarePackage, dep: PackageDeployment, now: float) 
 
 def _file_ok(p: SoftwarePackage) -> bool:
     return os.path.exists(os.path.join(PACKAGE_DIR, p.stored_name))
+
+
+def _busy_dep(db: Session, pid: int, mid: str) -> PackageDeployment | None:
+    return (db.query(PackageDeployment)
+            .filter(PackageDeployment.package_id == pid, PackageDeployment.machine_id == mid,
+                    PackageDeployment.status.in_(BUSY_STATES))
+            .order_by(PackageDeployment.id.desc()).first())
+
+
+def _pending_prereq(db: Session, p: SoftwarePackage, a: Agent, who: str, now: float, depth: int = 0,
+                    create: bool = True) -> PackageDeployment | None:
+    """설치되지 않은 선행 프로그램이 있으면 그 배포(없으면 새로 만듦)를 돌려준다 (S6). 여러 개면 마지막 것"""
+    last = None
+    for qid in prereq_ids(p):
+        q = db.query(SoftwarePackage).filter(SoftwarePackage.id == qid).first()
+        if not q or install_state(q, a)[0] == "installed":
+            continue
+        dep = _busy_dep(db, q.id, a.machine_id)
+        if dep is None and create and depth < 3 and _file_ok(q):
+            dep = start_install(db, q, a, who, now, depth=depth + 1)
+        if dep is not None and dep.status in BUSY_STATES:
+            last = dep
+    return last
+
+
+def start_install(db: Session, p: SoftwarePackage, a: Agent, who: str, now: float, dep: PackageDeployment | None = None,
+                  rollout_id: int | None = None, depth: int = 0, attempt: int = 1) -> PackageDeployment:
+    """설치 배포 시작: 선행 프로그램이 없으면 바로 명령, 있으면 선행 배포를 먼저 만들고 이 배포는 '선행 대기'"""
+    if dep is None:
+        dep = PackageDeployment(package_id=p.id, machine_id=a.machine_id, action="install", status="queued",
+                                requested_by=who[:64], created_at=now, updated_at=now, rollout_id=rollout_id,
+                                attempt=attempt)
+        db.add(dep)
+        db.flush()
+    pre = _pending_prereq(db, p, a, who, now, depth) if p.kind in ("msi", "exe") else None
+    if pre is not None:
+        dep.status, dep.after_id, dep.command_id, dep.updated_at = "waiting", pre.id, None, now
+        dep.message = f"선행 프로그램 '{pre.package.name if pre.package else pre.package_id}' 설치 후 진행"
+    else:
+        _issue(db, p, dep, now)
+    return dep
+
+
+def _release_waiting(db: Session, done: PackageDeployment, now: float) -> list[str]:
+    """선행 배포가 끝나면 기다리던 배포를 진행(성공) 또는 실패 처리. 깨울 PC 목록 반환"""
+    woke = []
+    for w in db.query(PackageDeployment).filter(PackageDeployment.status == "waiting",
+                                                 PackageDeployment.after_id == done.id).all():
+        name = done.package.name if done.package else f"#{done.package_id}"
+        if done.status != "success":
+            w.status, w.updated_at, w.after_id = "failed", now, None
+            w.message = f"선행 프로그램 '{name}' 설치가 끝나지 않아 진행하지 않음 ({STATUS_LABEL.get(done.status, done.status)})"
+            _release_waiting(db, w, now)
+            continue
+        if not w.package or not w.agent or not _file_ok(w.package):
+            w.status, w.updated_at, w.message = "failed", now, "서버에 설치 파일이 없음"
+            continue
+        start_install(db, w.package, w.agent, w.requested_by or "", now, dep=w)
+        woke.append(w.machine_id)
+    return woke
 
 
 @router.post("/api/packages/{pid}/deploy", dependencies=ADMIN_DEPS)
@@ -451,6 +668,10 @@ def deploy_package(pid: int, req: DeployRequest, db: Session = Depends(get_db),
         m._need_admin(actor, "드라이버 배포")
         if req.action != "install":
             raise HTTPException(status_code=400, detail="드라이버는 삭제 대신 [드라이버 관리 › 롤백]을 사용합니다.")
+    if p.kind == "script":
+        m._need_admin(actor, "스크립트 배포")  # PKG-2
+        if req.action != "install":
+            raise HTTPException(status_code=400, detail="스크립트는 실행만 할 수 있습니다.")
     if not _file_ok(p):
         raise HTTPException(status_code=410, detail="서버에 설치 파일이 없습니다. 다시 업로드하세요.")
     sent, queued, skipped, notify_ids = [], [], [], []
@@ -462,12 +683,10 @@ def deploy_package(pid: int, req: DeployRequest, db: Session = Depends(get_db),
         if p.kind == "driver" and not _drivers().supports_drv(a):
             skipped.append(f"{a.hostname}(에이전트 1.7 미만)")  # 구버전은 드라이버 묶음을 설치하지 못함
             continue
-        busy = (
-            db.query(PackageDeployment)
-            .filter(PackageDeployment.package_id == p.id, PackageDeployment.machine_id == mid,
-                    PackageDeployment.status.in_(BUSY_STATES))
-            .first()
-        )
+        if p.kind == "script" and not supports_p6(a):
+            skipped.append(f"{a.hostname}(에이전트 1.9 미만)")  # 구버전은 스크립트를 실행하지 못함
+            continue
+        busy = _busy_dep(db, p.id, mid)
         if busy and busy.status == "requested" and req.action == "install":
             # 승인 대기 중인 셀프 설치 요청이 있으면 그 요청을 승인한 것으로 처리
             dep = busy
@@ -476,18 +695,25 @@ def deploy_package(pid: int, req: DeployRequest, db: Session = Depends(get_db),
             skipped.append(a.hostname)
             continue
         else:
+            dep = None
+        if req.action == "install":
+            dep = start_install(db, p, a, actor["username"], now, dep=dep)
+        else:
             dep = PackageDeployment(package_id=p.id, machine_id=mid, action=req.action, status="queued",
                                     requested_by=actor["username"], created_at=now, updated_at=now)
             db.add(dep)
             db.flush()
-        _issue(db, p, dep, now)
+            _issue(db, p, dep, now)
         if m.is_online(a):
             sent.append(a.hostname)
             notify_ids.append(mid)
         else:
             queued.append(a.hostname)
     verb = "설치" if req.action == "install" else "삭제"
-    msg = f"프로그램 {verb} 요청 [{p.name} {p.version}] → 즉시 {len(sent)}대"
+    what = "스크립트" if p.kind == "script" else "프로그램"
+    if p.kind == "script":
+        verb = "실행"
+    msg = f"{what} {verb} 요청 [{p.name} {p.version}] → 즉시 {len(sent)}대"
     if queued:
         msg += f" / 다음 부팅 시 {len(queued)}대"
     if skipped:
@@ -499,16 +725,39 @@ def deploy_package(pid: int, req: DeployRequest, db: Session = Depends(get_db),
     return {"ok": True, "sent": len(sent), "queued": queued, "skipped": skipped}
 
 
+@router.get("/api/packages/{pid}/versions", dependencies=ADMIN_DEPS)
+def package_versions(pid: int, db: Session = Depends(get_db)):
+    """버전별 패키지 이력 (S6): 이름이 같은 등록 프로그램을 버전 순으로 + 버전별 배포 결과"""
+    p = _get_pkg(db, pid)
+    same = [x for x in db.query(SoftwarePackage).filter(SoftwarePackage.kind == p.kind).all()
+            if x.name.strip().lower() == p.name.strip().lower()]
+    agents = db.query(Agent).filter(Agent.status == "active").all()
+    out = []
+    for x in sorted(same, key=lambda q: (_ver_tuple(q.version), q.id), reverse=True):
+        latest = _latest_deployments(x)
+        out.append({"id": x.id, "version": x.version, "filename": x.filename, "size": x.size, "sha256": x.sha256,
+                    "created_by": x.created_by, "created_at": x.created_at, "current": x.id == p.id,
+                    "installed_count": sum(1 for a in agents if install_state(x, a)[0] != "none") if x.kind != "script" else 0,
+                    "success": sum(1 for d in latest.values() if d.status == "success"),
+                    "failed": sum(1 for d in latest.values() if d.status == "failed"),
+                    "file_ok": _file_ok(x)})
+    return {"name": p.name, "versions": out}
+
+
 @router.post("/api/deployments/{did}/cancel", dependencies=ADMIN_DEPS)
 def cancel_deployment(did: int, db: Session = Depends(get_db), actor: dict = Depends(verify_admin)):
     d = db.query(PackageDeployment).filter(PackageDeployment.id == did).first()
     if not d:
         raise HTTPException(status_code=404, detail="배포 기록을 찾을 수 없습니다.")
-    if d.status != "queued" or not d.command_id:
+    if d.status == "waiting":
+        d.command_id = None
+    elif d.status != "queued" or not d.command_id:
         raise HTTPException(status_code=409, detail="이미 PC에 전달된 작업은 취소할 수 없습니다.")
-    db.query(AgentCommand).filter(AgentCommand.id == d.command_id).delete()
+    else:
+        db.query(AgentCommand).filter(AgentCommand.id == d.command_id).delete()
     d.status, d.command_id, d.updated_at = "cancelled", None, time.time()
     d.message = f"{actor['username']} 님이 취소"
+    _release_waiting(db, d, d.updated_at)
     db.commit()
     return {"ok": True}
 
@@ -610,8 +859,11 @@ def approve_request(did: int, db: Session = Depends(get_db), actor: dict = Depen
     if not d.package or not _file_ok(d.package):
         raise HTTPException(status_code=410, detail="서버에 설치 파일이 없습니다.")
     now = time.time()
-    _issue(db, d.package, d, now)
-    d.message = f"{actor['username']} 님이 승인"
+    if not d.agent:
+        raise HTTPException(status_code=404, detail="PC를 찾을 수 없습니다.")
+    start_install(db, d.package, d.agent, d.requested_by or actor["username"], now, dep=d)
+    if d.status != "waiting":
+        d.message = f"{actor['username']} 님이 승인"
     host = d.agent.hostname if d.agent else d.machine_id
     m.log_event(db, "console", f"셀프 설치 승인: {d.package.name} {d.package.version} → {host} (by {actor['username']})")
     online = bool(d.agent and m.is_online(d.agent))
@@ -638,9 +890,37 @@ def reject_request(did: int, req: RejectRequest, db: Session = Depends(get_db), 
 # ==========================================================
 # 에이전트 API
 # ==========================================================
+_dl_lock = threading.Lock()
+_dl_active: dict[str, float] = {}  # 다운로드 키 → 마지막으로 데이터를 보낸 시각
+
+
+def active_downloads(now: float | None = None) -> int:
+    now = now or time.time()
+    with _dl_lock:
+        for k, ts in list(_dl_active.items()):
+            if now - ts > DL_IDLE_SEC:
+                _dl_active.pop(k, None)
+        return len(_dl_active)
+
+
+def parse_range(value: str, size: int) -> tuple[int, int] | None:
+    """'bytes=N-' 또는 'bytes=N-M' 한 구간만 (여러 구간은 받지 않음). 범위 밖이면 ValueError"""
+    if not value:
+        return None
+    m = re.fullmatch(r"\s*bytes=(\d{1,15})-(\d{0,15})\s*", value)
+    if not m:
+        raise ValueError("bad range")
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else size - 1
+    if start >= size or end < start:
+        raise ValueError("unsatisfiable")
+    return start, min(end, size - 1)
+
+
 @router.get("/api/agent/packages/{pid}/file", dependencies=[Depends(require_ready)])
-def download_package(pid: int, agent: Agent = Depends(verify_agent), db: Session = Depends(get_db)):
-    """이 PC에 진행 중인 설치 요청이 있는 프로그램만 내려받을 수 있다"""
+def download_package(pid: int, request: Request, agent: Agent = Depends(verify_agent), db: Session = Depends(get_db)):
+    """이 PC에 진행 중인 설치 요청이 있는 프로그램만 내려받을 수 있다.
+    v3.0 P6: 이어받기(Range, 이 경로만 — PKG-1) · 동시 다운로드 상한(기본 20대, 1.9 이상 에이전트에 적용)"""
     p = _get_pkg(db, pid)
     ok = (
         db.query(PackageDeployment.id)
@@ -653,7 +933,49 @@ def download_package(pid: int, agent: Agent = Depends(verify_agent), db: Session
     path = os.path.join(PACKAGE_DIR, p.stored_name)
     if not os.path.exists(path):
         raise HTTPException(status_code=410, detail="서버에 설치 파일이 없습니다.")
-    return FileResponse(path, media_type="application/octet-stream", filename=p.filename)
+    size = os.path.getsize(path)
+    try:
+        rng = parse_range(request.headers.get("range", ""), size)
+    except ValueError:
+        raise HTTPException(status_code=416, detail="요청한 범위가 올바르지 않습니다.",
+                            headers={"Content-Range": f"bytes */{size}"})
+    key = f"{agent.machine_id}:{pid}"
+    now = time.time()
+    if supports_p6(agent):  # 이전 에이전트는 기다렸다 다시 받는 기능이 없어 상한을 적용하지 않음 (숫자에는 포함)
+        busy = active_downloads(now)
+        with _dl_lock:
+            mine = key in _dl_active
+        if busy >= MAX_DL and not mine:
+            raise HTTPException(status_code=503, detail=f"동시 다운로드가 많아 잠시 후 이어받습니다 (현재 {busy}대).",
+                                headers={"Retry-After": "30"})
+    start, end = rng if rng else (0, size - 1)
+    with _dl_lock:
+        _dl_active[key] = now
+
+    def body():
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(1024 * 256, left))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    with _dl_lock:
+                        _dl_active[key] = time.time()
+                    yield chunk
+        finally:
+            with _dl_lock:
+                _dl_active.pop(key, None)
+
+    quoted = urllib.parse.quote(p.filename or "package")
+    headers = {"Accept-Ranges": "bytes", "Content-Length": str(end - start + 1),
+               "Content-Disposition": f"attachment; filename*=UTF-8''{quoted}"}
+    if rng:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(body(), status_code=206 if rng else 200, media_type="application/octet-stream",
+                             headers=headers)
 
 
 def _ver_tuple(v: str) -> tuple:
@@ -684,11 +1006,9 @@ def agent_catalog(agent: Agent = Depends(verify_agent), db: Session = Depends(ge
         .order_by(SoftwarePackage.name, SoftwarePackage.id.desc())
         .all()
     )
+    names = {x.id: x.name for x in db.query(SoftwarePackage).all()}
     for p in pkgs:
-        installed, ver = detect(p, software)
-        state = "none"
-        if installed:
-            state = "update" if ver and p.version and _ver_tuple(ver) < _ver_tuple(p.version) else "installed"
+        state, ver = install_state(p, agent, software)
         dep = (
             db.query(PackageDeployment)
             .filter(PackageDeployment.package_id == p.id, PackageDeployment.machine_id == agent.machine_id)
@@ -700,6 +1020,7 @@ def agent_catalog(agent: Agent = Depends(verify_agent), db: Session = Depends(ge
             "description": p.description or "", "size": p.size, "kind": p.kind,
             "approval": bool(p.self_approval), "has_icon": bool(p.icon_type), "icon_rev": p.icon_rev or 0,
             "state": state, "installed_version": ver,
+            "prereqs": [names[i] for i in prereq_ids(p) if i in names],
             "request": {
                 "id": dep.id, "action": dep.action, "status": dep.status,
                 "status_label": SELF_LABEL.get(dep.status) or STATUS_LABEL.get(dep.status, dep.status),
@@ -707,6 +1028,21 @@ def agent_catalog(agent: Agent = Depends(verify_agent), db: Session = Depends(ge
             } if dep else None,
         })
     return {"items": items, "software_ts": agent.software_ts}
+
+
+@router.get("/api/agent/requests", dependencies=[Depends(require_ready)])
+def agent_request_history(agent: Agent = Depends(verify_agent), db: Session = Depends(get_db)):
+    """설치 센터 [요청 이력] (S1): 이 PC의 셀프 설치 요청과 결과 (최근 30건)"""
+    rows = (db.query(PackageDeployment)
+            .filter(PackageDeployment.machine_id == agent.machine_id,
+                    PackageDeployment.requested_by.like(f"{SELF_PREFIX}%"))
+            .order_by(PackageDeployment.id.desc()).limit(30).all())
+    return {"items": [{
+        "id": d.id, "name": d.package.name if d.package else "(삭제된 프로그램)",
+        "version": d.package.version if d.package else "", "status": d.status,
+        "status_label": SELF_LABEL.get(d.status) or STATUS_LABEL.get(d.status, d.status),
+        "message": d.message or "", "created_at": d.created_at, "updated_at": d.updated_at,
+    } for d in rows]}
 
 
 @router.get("/api/agent/catalog/{pid}/icon", dependencies=[Depends(require_ready)])
@@ -756,11 +1092,12 @@ def agent_self_request(pid: int, req: SelfInstallRequest, agent: Agent = Depends
         m.log_event(db, agent.hostname, f"셀프 설치 요청 (승인 대기): {name} by {user or '-'}")
         db.commit()
         return {"ok": True, "status": "requested", "status_label": STATUS_LABEL["requested"]}
-    _issue(db, p, dep, now)
+    start_install(db, p, agent, who, now, dep=dep)
     m.log_event(db, agent.hostname, f"셀프 설치 시작: {name} by {user or '-'}")
     db.commit()
     m.notify_agent_realtime(agent.machine_id, "command")
-    return {"ok": True, "status": "queued", "status_label": SELF_LABEL["queued"]}
+    st = dep.status
+    return {"ok": True, "status": st, "status_label": SELF_LABEL.get(st) or STATUS_LABEL.get(st, st)}
 
 
 @router.post("/api/agent/progress", dependencies=[Depends(require_ready)])
@@ -781,16 +1118,32 @@ def report_progress(req: ProgressReport, agent: Agent = Depends(verify_agent), d
     d.exit_code = req.exit_code
     d.command_id = None
     d.updated_at = time.time()
+    if req.output:
+        d.output = req.output[-4096:]  # 스크립트 출력 끝 4KB (PKG-2)
     if req.status in ("success", "failed"):
         name = f"{d.package.name} {d.package.version}" if d.package else f"#{d.package_id}"
         verb = "설치" if d.action == "install" else "삭제"
+        what = "프로그램"
+        if d.package and d.package.kind == "script":
+            what, verb = "스크립트", "실행"
         result = "완료" if req.status == "success" else "실패"
-        m.log_event(db, agent.hostname, f"프로그램 {verb} {result}: {name} (종료 코드 {req.exit_code}) {d.message}")
+        m.log_event(db, agent.hostname, f"{what} {verb} {result}: {name} (종료 코드 {req.exit_code}) {d.message}")
         if req.status == "failed":
-            m.notify_console(db, "error", "deploy", f"프로그램 {verb} 실패: {agent.hostname}",
+            m.notify_console(db, "error", "deploy", f"{what} {verb} 실패: {agent.hostname}",
                              f"{name} — {d.message} (종료 코드 {req.exit_code})", agent.machine_id)
+    woke = _release_waiting(db, d, d.updated_at) if req.status in ("success", "failed") else []
+    rid = d.rollout_id if req.status in ("success", "failed") else None
     db.commit()
+    for mid in woke:
+        m.notify_agent_realtime(mid, "command")
+    if rid:
+        _rollouts().tick_safe(rid)  # 단계 배포: 이 단계가 끝났는지 바로 판정
     return {"ok": True}
+
+
+def _rollouts():
+    from . import rollouts
+    return rollouts
 
 
 # ==========================================================
@@ -821,6 +1174,7 @@ def on_command_cancelled(db: Session, cmd: AgentCommand, actor: str = "") -> Non
     if d and d.status == "queued":
         d.status, d.command_id, d.updated_at = "cancelled", None, time.time()
         d.message = "대기 중 취소"
+        _release_waiting(db, d, d.updated_at)
 
 
 def on_command_expired(db: Session, cmd: AgentCommand) -> None:
@@ -835,6 +1189,7 @@ def on_command_expired(db: Session, cmd: AgentCommand) -> None:
     if d and d.status == "queued":
         d.status, d.command_id, d.updated_at = "failed", None, time.time()
         d.message = "PC가 대기 기간 동안 켜지지 않아 만료됨"
+        _release_waiting(db, d, d.updated_at)
 
 
 def cleanup(db: Session) -> None:
@@ -847,6 +1202,13 @@ def cleanup(db: Session) -> None:
         if (d.updated_at or 0) < now - limit:
             d.status, d.updated_at, d.command_id = "failed", now, None
             d.message = "에이전트 응답이 없어 실패로 처리 (PC 종료·서비스 재시작 등). 다시 배포하세요."
+    # 선행 배포가 사라졌거나 이미 끝났는데 남은 '선행 대기'는 다시 판단
+    for w in db.query(PackageDeployment).filter(PackageDeployment.status == "waiting").all():
+        pre = db.query(PackageDeployment).filter(PackageDeployment.id == w.after_id).first() if w.after_id else None
+        if pre is None:
+            w.status, w.updated_at, w.after_id, w.message = "failed", now, None, "선행 프로그램 배포 기록이 없어 진행하지 않음"
+        elif pre.status in TERMINAL_STATES:
+            _release_waiting(db, pre, now)
     cutoff = now - DEPLOY_KEEP_DAYS * 86400
     # 보관 기간 동안 처리되지 않은 셀프 설치 요청은 자동 거절
     for d in db.query(PackageDeployment).filter(PackageDeployment.status == "requested",

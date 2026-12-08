@@ -24,6 +24,8 @@ def check_format(path: str, kind: str) -> str:
     """문제가 있으면 오류 메시지, 정상이면 ''"""
     if kind == "driver":
         return check_driver_zip(path)
+    if kind == "script":
+        return check_script(path)
     try:
         with open(path, "rb") as f:
             head = f.read(4096)
@@ -44,6 +46,32 @@ def check_format(path: str, kind: str) -> str:
     else:
         sig = head[pe_off:pe_off + 4]
     return "" if sig == b"PE\x00\x00" else "Windows 실행 파일(EXE) 형식이 아닙니다 (PE 헤더 없음)."
+
+
+def check_script(path: str) -> str:
+    """스크립트(v3.0 P6): 텍스트 파일인지 (UTF-8 · UTF-16(BOM) · CP949). 실행 파일을 확장자만 바꿔 올리는 것을 막는다"""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1024 * 1024 + 1)
+    except OSError as e:
+        return f"파일을 읽을 수 없습니다: {e}"
+    if data.startswith(b"MZ"):
+        return "스크립트 파일이 아닙니다 (실행 파일 형식)."
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            data.decode("utf-16")
+            return ""
+        except UnicodeDecodeError:
+            return "스크립트 문자 인코딩을 읽을 수 없습니다."
+    if b"\x00" in data:
+        return "스크립트 파일이 아닙니다 (텍스트가 아닌 내용 포함)."
+    for enc in ("utf-8-sig", "cp949"):
+        try:
+            data.decode(enc)
+            return ""
+        except UnicodeDecodeError:
+            continue
+    return "스크립트 문자 인코딩을 읽을 수 없습니다 (UTF-8 · UTF-16 · CP949 만 지원)."
 
 
 def check_signature(path: str) -> tuple[str, str]:

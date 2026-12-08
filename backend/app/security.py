@@ -43,13 +43,17 @@ def current_admin(
     if not user:
         raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
     user["token"] = x_session_token
-    return user
+    from . import auth_ext  # v3.0 P6: 2단계 인증 상태 · 운영자 관리 범위
+
+    return auth_ext.decorate(user)
 
 
 def verify_admin(user: dict = Depends(current_admin)) -> dict:
     """일반 관리 API용(관리자·운영자 공통): 임시 비밀번호 상태에서는 비밀번호 변경 전까지 사용 불가"""
     if user.get("must_change"):
         raise HTTPException(status_code=403, detail="PASSWORD_CHANGE_REQUIRED")
+    if user.get("totp_setup"):  # v3.0 P6 (C6): 관리자는 2단계 인증을 등록해야 다른 기능 사용 가능
+        raise HTTPException(status_code=403, detail="TOTP_SETUP_REQUIRED")
     return user
 
 

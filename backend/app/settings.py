@@ -16,7 +16,9 @@
   "require_signed_packages": false,  // true: 코드 서명(Authenticode)이 유효한 설치 파일만 등록
   "require_malware_scan": false, // true: Defender 검사를 하지 못한 설치 파일은 등록 거부 (false 여도 콘솔에 경고)
   "default_usb_mode": "allow",   // 새로 승인한 PC의 저장장치 정책 (allow | readonly | block)
-  "security_log_mb": 128         // PC의 Windows 보안 로그 최대 크기(MB). 작을 때만 늘림, 0 = 관리 안 함
+  "security_log_mb": 128,        // PC의 Windows 보안 로그 최대 크기(MB). 작을 때만 늘림, 0 = 관리 안 함
+  "admin_totp_required": true,   // v3.0 P6: 관리자 2단계 인증(OTP) 필수. 서버 PC에서만 바꿀 수 있음 (콘솔 설정 아님)
+  "max_concurrent_downloads": 20 // v3.0 P6: 설치 파일 동시 다운로드 PC 수 (넘으면 에이전트가 기다렸다 이어받음)
 }
 """
 import ipaddress
@@ -34,6 +36,7 @@ DEFAULTS = {
     "host": "0.0.0.0", "port": DEFAULT_PORT, "admin_allowed_ips": [], "tls": False, "cors_origins": [],
     "enrollment_key": "", "max_pending": 200, "register_per_min": 20, "require_signed_packages": False,
     "require_malware_scan": False, "default_usb_mode": "allow", "security_log_mb": 128,
+    "admin_totp_required": True, "max_concurrent_downloads": 20,
 }
 # 설정 파일이 아예 없는 새 설치는 HTTPS 로 시작한다 (기존 설치는 파일이 있으므로 그대로 유지 →
 # 1.2 미만 에이전트가 끊기지 않음). 새 설치는 에이전트도 새로 깔리므로 처음부터 인증서를 고정한다.
@@ -96,6 +99,12 @@ def _validate(cfg: dict) -> dict:
     except (TypeError, ValueError):
         mb = 128
     out["security_log_mb"] = mb if mb in SECURITY_LOG_CHOICES else 128
+    out["admin_totp_required"] = cfg.get("admin_totp_required") is not False
+    try:
+        dl = int(cfg.get("max_concurrent_downloads", 20))
+    except (TypeError, ValueError):
+        dl = 20
+    out["max_concurrent_downloads"] = dl if 1 <= dl <= 500 else 20
     return out
 
 

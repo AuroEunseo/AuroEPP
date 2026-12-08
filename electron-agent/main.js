@@ -567,6 +567,13 @@ ipcMain.handle('catalog-icon', async (_e, { id, rev }) => {
   return url;
 });
 
+// v3.0 P6 설치 센터 요청 이력
+ipcMain.handle('catalog-history', async () => {
+  const r = await agentRequest('GET', '/api/agent/requests');
+  if (r.error) return { ok: false, error: r.error, items: [] };
+  return { ok: true, items: r.json.items || [] };
+});
+
 ipcMain.handle('catalog-request', async (_e, { id }) => {
   let user = '';
   try {

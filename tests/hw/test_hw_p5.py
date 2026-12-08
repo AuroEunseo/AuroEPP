@@ -143,7 +143,7 @@ def test_collect_off_windows_and_worker(tmp_path, monkeypatch):
     import worker
 
     assert hw_inv.collect() is None                                   # Windows 가 아니면 수집하지 않음
-    assert worker.AGENT_VER == "1.8.0"
+    assert tuple(int(x) for x in worker.AGENT_VER.split(".")) >= (1, 8, 0)
     monkeypatch.setattr(worker, "HW_STATE_FILE", str(tmp_path / "hw_state.json"))
     w = worker.AgentWorker(threading.Event())
     inv = hw_inv.normalize(raw_hw())
@@ -163,7 +163,7 @@ def test_collect_off_windows_and_worker(tmp_path, monkeypatch):
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
     shutil.copytree(os.path.join(ROOT, "backend", "app"), tmp_path / "app")
-    (tmp_path / "server_config.json").write_text(json.dumps({"host": "127.0.0.1", "port": 1557}), encoding="utf-8")
+    (tmp_path / "server_config.json").write_text(json.dumps({"host": "127.0.0.1", "port": 1557, "admin_totp_required": False}), encoding="utf-8")
     _purge(["app"])
     monkeypatch.syspath_prepend(str(tmp_path))
     from fastapi.testclient import TestClient

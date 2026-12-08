@@ -256,6 +256,7 @@
           <button class="tab" data-f="none">설치 안 됨</button>
           <button class="tab" data-f="update">업데이트</button>
           <button class="tab" data-f="installed">설치됨</button>
+          <button class="tab" data-f="history">요청 이력</button>
         </div>
       </div>
       <div id="list"><div class="empty">목록을 불러오는 중...</div></div>
@@ -345,7 +346,7 @@
 <script>
   const api = window.agentApi;
   const TITLES = { home: 'AURORA Endpoint Agent', store: '프로그램 설치', server: '서버 연결 관리', usb: 'USB 사용' };
-  const ACTIVE = ['queued', 'sent', 'downloading', 'installing'];
+  const ACTIVE = ['queued', 'sent', 'downloading', 'installing', 'waiting'];
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmtSize = (n) => n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.ceil(n / 1024) + ' KB';
   let tokenFp = '';
@@ -548,6 +549,7 @@
     if (it.state === 'installed') out.push('<span class="tag ok">설치됨' + (it.installed_version ? ' ' + esc(it.installed_version) : '') + '</span>');
     if (it.state === 'update') out.push('<span class="tag up">새 버전 (현재 ' + esc(it.installed_version) + ')</span>');
     if (it.approval) out.push('<span class="tag appr">승인 필요</span>');
+    if (it.prereqs && it.prereqs.length) out.push('<span class="tag" title="설치 전에 먼저 설치되는 프로그램">함께 설치: ' + esc(it.prereqs.join(', ')) + '</span>');
     return out.join(' ');
   }
   function iconHtml(it) {
@@ -563,8 +565,24 @@
     const busy = items.filter(isBusy).length;
     el.innerHTML = `<span class="dot ok"></span>설치 가능 ${items.length}개` + (up ? ` · 업데이트 ${up}개` : '') + (busy ? ` · 진행 중 ${busy}개` : '');
   }
+  let history = [];
+  const HIST_TONE = { success: 'ok', failed: 'fail', rejected: 'fail', cancelled: '', requested: 'wait', waiting: 'wait' };
+  function renderHistory(el) {
+    if (!history.length) { el.innerHTML = '<div class="empty">설치 센터에서 요청한 기록이 없습니다.</div>'; return; }
+    el.innerHTML = history.map((h) => `<div class="item"><div class="body">
+        <div class="name">${esc(h.name)}<span class="ver">${esc(h.version)}</span></div>
+        <div class="meta">요청 ${esc(new Date(h.created_at * 1000).toLocaleString('ko-KR'))} · 마지막 변경 ${esc(new Date(h.updated_at * 1000).toLocaleString('ko-KR'))}</div>
+        ${h.message ? `<div class="note ${HIST_TONE[h.status] || ''}">${esc(h.message)}</div>` : ''}
+      </div><div class="side"><span class="tag ${h.status === 'success' ? 'ok' : h.status === 'failed' || h.status === 'rejected' ? 'appr' : 'up'}">${esc(h.status_label)}</span></div></div>`).join('');
+  }
+  async function loadHistory() {
+    const r = await api.catalogHistory();
+    history = r.ok ? r.items : [];
+    if (filter === 'history') renderStore();
+  }
   function renderStore() {
     const el = document.getElementById('list');
+    if (filter === 'history') { renderHistory(el); return; }
     if (catError && !items.length) { el.innerHTML = `<div class="error">${esc(catError)}</div>`; return; }
     const q = document.getElementById('q').value.trim().toLowerCase();
     const shown = items.filter((it) => (filter === 'all' || it.state === filter) &&
@@ -634,6 +652,7 @@
       document.querySelectorAll('.tab').forEach((x) => x.classList.remove('on'));
       t.classList.add('on');
       filter = t.getAttribute('data-f');
+      if (filter === 'history') loadHistory();
       renderStore();
     });
   }

@@ -252,7 +252,7 @@ def test_engine_query(eng):
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
     shutil.copytree(os.path.join(ROOT, "backend", "app"), tmp_path / "app")
-    (tmp_path / "server_config.json").write_text(json.dumps({"host": "127.0.0.1", "port": 1557}), encoding="utf-8")
+    (tmp_path / "server_config.json").write_text(json.dumps({"host": "127.0.0.1", "port": 1557, "admin_totp_required": False}), encoding="utf-8")
     _purge(["app"])
     monkeypatch.syspath_prepend(str(tmp_path))
     from fastapi.testclient import TestClient

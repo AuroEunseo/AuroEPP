@@ -86,6 +86,7 @@ export default function App() {
     return (
       <LoginScreen
         forcePasswordChange={forcePwChange}
+        forceTotpSetup={auth.forceTotp}
         usernameHint={username || undefined}
         onLoggedIn={auth.onLoggedIn}
       />

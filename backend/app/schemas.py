@@ -97,6 +97,8 @@ class CheckinRequest(BaseModel):
     drivers: Optional[Dict[str, Any]] = None
     # v3.0 P5: 하드웨어 자산 (해시가 바뀐 경우만 보냄)
     hw: Optional[Dict[str, Any]] = None
+    # v3.0 P6: 감지 규칙(파일·레지스트리) 평가 결과 {package_id: 버전}
+    pkg_detect: Optional[Dict[str, Any]] = None
 
 
 class LoginRequest(BaseModel):
@@ -135,6 +137,9 @@ class PackageCreateRequest(BaseModel):
     description: str = ""
     self_service: bool = False
     self_approval: bool = False
+    detect_type: str = "name"  # v3.0 P6: name | msi | file | reg
+    detect_value: str = ""
+    prereq_ids: List[int] = Field(default_factory=list, max_length=5)
 
 
 class PackageUpdateRequest(BaseModel):
@@ -149,6 +154,9 @@ class PackageUpdateRequest(BaseModel):
     description: str = ""
     self_service: bool = False
     self_approval: bool = False
+    detect_type: str = "name"  # v3.0 P6: name | msi | file | reg
+    detect_value: str = ""
+    prereq_ids: List[int] = Field(default_factory=list, max_length=5)
 
 
 class DeployRequest(BaseModel):
@@ -162,6 +170,7 @@ class ProgressReport(BaseModel):
     progress: int = 0
     message: str = ""
     exit_code: Optional[int] = None
+    output: str = Field(default="", max_length=8192)  # v3.0 P6 스크립트 출력 끝부분
 
 
 class SelfInstallRequest(BaseModel):

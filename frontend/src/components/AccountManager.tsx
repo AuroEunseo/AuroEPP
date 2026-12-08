@@ -1,16 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { UserPlus, Trash2, KeyRound, Copy, Users } from 'lucide-react';
+import { UserPlus, Trash2, KeyRound, Copy, Users, ShieldOff, Layers } from 'lucide-react';
 import { apiFetch, errorMessage } from '../api';
 import { ConsoleAccount } from '../types';
 
 interface Props {
   currentUser: string;
   onToast: (msg: string) => void;
+  /** 관리 범위로 지정할 수 있는 그룹 */
+  rings?: string[];
 }
 
 const ROLE_OPTIONS = [
-  { value: 'operator', label: '운영자', desc: 'PC 관리·정책·명령 등 모든 기능 (계정 관리 제외)' },
-  { value: 'admin', label: '관리자', desc: '운영자 권한 + 콘솔 계정 생성·삭제·권한 변경' },
+  { value: 'operator', label: '운영자', desc: '조회·업데이트 명령·프로그램 배포·USB 임시 허용 등 (정책 변경·스크립트·계정 관리 제외). 관리 범위를 지정하면 그 그룹 PC만' },
+  { value: 'admin', label: '관리자', desc: '전체 기능 + 콘솔 계정 관리. 2단계 인증(OTP) 필수' },
 ];
 
 function fmt(ts?: number | null) {
@@ -18,7 +20,8 @@ function fmt(ts?: number | null) {
 }
 
 /** 설정 탭 > 콘솔 계정 관리 (관리자 권한 계정에만 표시) */
-export const AccountManager: React.FC<Props> = ({ currentUser, onToast }) => {
+export const AccountManager: React.FC<Props> = ({ currentUser, onToast, rings = [] }) => {
+  const [scopeEdit, setScopeEdit] = useState<{ username: string; rings: string[] } | null>(null);
   const [rows, setRows] = useState<ConsoleAccount[]>([]);
   const [error, setError] = useState('');
   const [newName, setNewName] = useState('');
@@ -77,6 +80,29 @@ export const AccountManager: React.FC<Props> = ({ currentUser, onToast }) => {
       );
       setIssued({ username: a.username, password: res.temp_password });
       onToast(`✓ ${res.message}`);
+      load();
+    } catch (err) {
+      alert(errorMessage(err));
+    }
+  };
+
+  const resetTotp = async (a: ConsoleAccount) => {
+    if (!confirm(`'${a.username}' 계정의 2단계 인증을 초기화할까요?\n휴대폰을 잃어버린 경우에 씁니다. 그 계정의 로그인 세션이 종료되고, 다음 로그인 때 다시 등록합니다.`)) return;
+    try {
+      const res = await apiFetch<{ message: string }>(`/accounts/${encodeURIComponent(a.username)}/totp/reset`, {});
+      onToast(`✓ ${res.message}`);
+      load();
+    } catch (err) {
+      alert(errorMessage(err));
+    }
+  };
+
+  const saveScope = async () => {
+    if (!scopeEdit) return;
+    try {
+      await apiFetch(`/operators/${encodeURIComponent(scopeEdit.username)}/scope`, { rings: scopeEdit.rings }, 'PUT');
+      onToast(scopeEdit.rings.length ? `✓ 관리 범위: ${scopeEdit.rings.join(', ')}` : '✓ 관리 범위: 전체');
+      setScopeEdit(null);
       load();
     } catch (err) {
       alert(errorMessage(err));
@@ -179,6 +205,8 @@ export const AccountManager: React.FC<Props> = ({ currentUser, onToast }) => {
               <th>아이디</th>
               <th>권한</th>
               <th>상태</th>
+              <th>2단계 인증</th>
+              <th>관리 범위</th>
               <th>생성</th>
               <th>최근 접속</th>
               <th style={{ textAlign: 'right' }}>관리</th>
@@ -212,6 +240,31 @@ export const AccountManager: React.FC<Props> = ({ currentUser, onToast }) => {
                       {a.must_change ? '비밀번호 변경 대기' : '사용 중'}
                     </span>
                   </td>
+                  <td>
+                    {a.totp ? <span className="badge badge-ok">등록됨</span>
+                      : <span className={`badge ${a.totp_required ? 'badge-warn' : ''}`}>{a.totp_required ? '다음 로그인 때 등록' : '사용 안 함'}</span>}
+                  </td>
+                  <td style={{ fontSize: 12 }}>
+                    {a.role === 'admin' ? <span style={{ color: 'var(--text-muted)' }}>전체</span> : scopeEdit?.username === a.username ? (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+                        {rings.map((r) => {
+                          const on = scopeEdit.rings.includes(r);
+                          return (
+                            <button key={r} type="button" className={`chip ${on ? 'on' : ''}`} style={{ fontSize: 11, padding: '2px 8px' }}
+                              onClick={() => setScopeEdit({ ...scopeEdit, rings: on ? scopeEdit.rings.filter((x) => x !== r) : [...scopeEdit.rings, r] })}>{r}</button>
+                          );
+                        })}
+                        <button className="btn btn-primary" style={{ padding: '2px 8px', fontSize: 11 }} onClick={saveScope}>저장</button>
+                        <button className="btn btn-ghost" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => setScopeEdit(null)}>취소</button>
+                        <div style={{ width: '100%', fontSize: 10.5, color: 'var(--text-muted)' }}>아무것도 고르지 않으면 전체</div>
+                      </div>
+                    ) : (
+                      <button className="btn btn-ghost" style={{ padding: '2px 8px', fontSize: 11.5 }}
+                        onClick={() => setScopeEdit({ username: a.username, rings: a.scope || [] })}>
+                        <Layers size={11} /> {a.scope?.length ? a.scope.join(', ') : '전체'}
+                      </button>
+                    )}
+                  </td>
                   <td style={{ fontSize: 12 }}>
                     {fmt(a.created_at)}
                     {a.created_by && <div style={{ color: 'var(--text-muted)', fontSize: 11 }}>by {a.created_by}</div>}
@@ -221,6 +274,13 @@ export const AccountManager: React.FC<Props> = ({ currentUser, onToast }) => {
                     <button className="btn btn-ghost" style={{ padding: '4px 9px', fontSize: 11.5 }} disabled={isMe} onClick={() => resetPw(a)}>
                       <KeyRound size={12} /> 비밀번호 초기화
                     </button>{' '}
+                    {a.totp && (
+                      <>
+                        <button className="btn btn-ghost" style={{ padding: '4px 9px', fontSize: 11.5 }} disabled={isMe} onClick={() => resetTotp(a)}>
+                          <ShieldOff size={12} /> 2단계 인증 초기화
+                        </button>{' '}
+                      </>
+                    )}
                     <button className="btn btn-rose" style={{ padding: '4px 9px', fontSize: 11.5 }} disabled={isMe} onClick={() => remove(a)}>
                       <Trash2 size={12} /> 삭제
                     </button>

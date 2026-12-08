@@ -380,6 +380,10 @@ export interface ConsoleAccount {
   created_at: number;
   updated_at: number;
   last_active?: number | null;
+  /** v3.0 P6: 2단계 인증 등록 여부 · 운영자 관리 범위(null = 전체) */
+  totp?: boolean;
+  totp_required?: boolean;
+  scope?: string[] | null;
 }
 
 /** 10초 주기 경량 상태 (온라인 판정 + 변경 감지) */
@@ -422,7 +426,7 @@ export interface SoftwarePackage {
   filename: string;
   size: number;
   sha256: string;
-  kind: 'msi' | 'exe';
+  kind: 'msi' | 'exe' | 'script' | 'driver';
   install_args: string;
   uninstall_cmd: string;
   detect_name: string;
@@ -441,6 +445,13 @@ export interface SoftwarePackage {
   self_approval: boolean;
   has_icon: boolean;
   icon_rev: number;
+  /** v3.0 P6 */
+  detect_type?: string;
+  detect_value?: string;
+  detect_label?: string;
+  prereq_ids?: number[];
+  script_type?: string;
+  update_count?: number;
 }
 
 /** PC 1대에 대한 프로그램 설치/삭제 요청 */
@@ -459,7 +470,8 @@ export interface Deployment {
     | 'success'
     | 'failed'
     | 'cancelled'
-    | 'rejected';
+    | 'rejected'
+    | 'waiting';
   status_label: string;
   progress: number;
   exit_code: number | null;
@@ -470,6 +482,10 @@ export interface Deployment {
   package_name: string;
   package_version: string;
   hostname?: string;
+  /** v3.0 P6: 스크립트 출력 끝 4KB · 단계 배포 · 재시도 */
+  output?: string;
+  rollout_id?: number | null;
+  attempt?: number;
 }
 
 export interface PackageStatusRow {
@@ -482,4 +498,8 @@ export interface PackageStatusRow {
   installed_version: string;
   software_ts: number | null;
   deployment: Deployment | null;
+  /** v3.0 P6: none | installed | update */
+  state?: string;
+  agent_ver?: string;
+  p6?: boolean;
 }

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -274,6 +275,54 @@ def seed(srv_dir):
                                           [disk("합성 HDD 1TB", "SYN-HD-0003", "HDD", 1000, None, 36, 30950)],
                                           tpm="1.2", sb="unsupported", bl="off", build="19045",
                                           fails=("TPM 2.0", "UEFI · Secure Boot 지원"))}, headers=syn3)
+    # v3.0 P6 합성 데이터 (SYN-1~3 = 에이전트 1.9.0): 선행 프로그램 '합성 런타임' + SampleTool 1.3.0(MSI ProductCode 감지,
+    # 선행 = 런타임) 등록 → SYN-1 은 1.2.0 이 있어 '업데이트 가능'. 단계 배포 ring1 → ring0 (실패율 기준 10%, 재시도 0):
+    # SYN-1 성공 · SYN-2 실패 → 자동 중단. 점검 스크립트(ps1)를 SYN-1 에 실행해 출력 보관. 운영자 계정 관리 범위 ring0
+    # (합성 프로그램·ProductCode·출력, 실제 프로그램 아님)
+    import base64 as _b64
+
+    def up(name, data):
+        rq = urllib.request.Request(BASE + "/api/packages/upload", data=data,
+                                    headers={"X-Session-Token": t, "X-File-Name": urllib.parse.quote(name),
+                                             "Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(rq, timeout=15) as r:
+            return json.loads(r.read())["upload_id"]
+
+    def cmds(mid, tok, **extra):
+        res = call("/api/agents/checkin", {"hostname": f"PC-SAMPLE-0{mid}", "agent_ver": "1.9.0", "ack_supported": True,
+                                           "hotfix": "KB5000001", **extra},
+                   headers={"X-Machine-ID": f"SYN-{mid}", "X-Agent-Token": tok})
+        ctl = json.loads(_b64.b64decode(res["control"]["signed"]))
+        return [json.loads(_b64.b64decode(c["payload"]["signed"])) for c in ctl.get("commands", [])
+                if c.get("type") == "pkg_install"]
+    code = "{5A3C1E2D-7B44-4F0A-9E61-0C2D8B7A1F35}"
+    rt = call("/api/packages", {"upload_id": up("SynRuntime-1.0.exe", dummy[:2000] + b"RUNTIME"), "name": "합성 런타임",
+                                "version": "1.0", "install_args": "/S", "publisher": "합성 소프트"}, t)
+    st13 = call("/api/packages", {"upload_id": up("SampleTool-1.3.0-setup.exe", dummy + b"V130"), "name": "SampleTool",
+                                  "version": "1.3.0", "install_args": "/S", "detect_type": "msi", "detect_value": code,
+                                  "prereq_ids": [rt["id"]], "description": "합성 설명 (새 버전)", "self_service": True}, t)
+    sw = [{"name": "SampleTool", "version": "1.2.0", "publisher": "합성", "product_code": code},
+          {"name": "합성 런타임", "version": "1.0", "publisher": "합성 소프트", "product_code": ""}]
+    for i in (1, 2):
+        cmds(i, f"tok{i}" * 8, software=sw if i == 1 else sw[1:])
+    call("/api/rollouts", {"package_id": st13["id"], "rings": ["ring1", "ring0"], "fail_pct": 10, "retry_max": 0,
+                           "note": "합성 단계 배포"}, t)
+    for i, ok in ((1, True), (2, False)):
+        for b in cmds(i, f"tok{i}" * 8):
+            call("/api/agent/progress", {"deployment_id": b["deployment_id"], "status": "success" if ok else "failed",
+                                         "progress": 100, "exit_code": 0 if ok else 1603,
+                                         "message": "감지 규칙으로 설치 확인 (1.3.0)" if ok else "설치 중 치명적 오류 (합성)"},
+                 headers={"X-Machine-ID": f"SYN-{i}", "X-Agent-Token": f"tok{i}" * 8})
+    sc = call("/api/packages", {"upload_id": up("합성점검.ps1", "Write-Output '합성 점검'\r\n".encode("utf-8")),
+                                "name": "합성 디스크 정리 점검", "version": "1", "timeout_min": 10}, t)
+    call(f"/api/packages/{sc['id']}/deploy", {"machine_ids": ["SYN-1"]}, t)
+    for b in cmds(1, "tok1" * 8):
+        call("/api/agent/progress", {"deployment_id": b["deployment_id"], "status": "success", "progress": 100,
+                                     "exit_code": 0, "message": "스크립트 정상 종료",
+                                     "output": "[합성] 임시 파일 1,204개 정리 (812 MB)\n[합성] 휴지통 비움\n완료"},
+             headers={"X-Machine-ID": "SYN-1", "X-Agent-Token": "tok1" * 8})
+    call("/api/accounts", {"username": "syn.operator", "role": "operator", "password": "Synthetic-Op!2026"}, t)
+    call("/api/operators/syn.operator/scope", {"rings": ["ring0"]}, t, method="PUT")
     call("/api/auth/logout", {}, t)
     # 로그인 시 '콘솔 시작 검색'이 온라인 PC를 대상으로 하도록 마지막 통신 시각을 현재로
     c = sqlite3.connect(os.path.join(srv_dir, "aurora_enterprise.db"))
@@ -299,7 +348,7 @@ def main():
                         ignore=shutil.ignore_patterns("__pycache__"))
         # 기존 설치(HTTP) 조건으로 고정: 설정 파일이 없으면 새 설치로 보고 HTTPS 로 시작하기 때문
         with open(os.path.join(srv_dir, "server_config.json"), "w", encoding="utf-8") as f:
-            json.dump({"host": "127.0.0.1", "port": PORT}, f)
+            json.dump({"host": "127.0.0.1", "port": PORT, "admin_totp_required": False}, f)  # 2단계 인증은 tests/p6 에서 시험
 
         print("[2/4] 테스트 서버 시작...")
         log = open(os.path.join(work, "server.log"), "w", encoding="utf-8")

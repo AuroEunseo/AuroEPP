@@ -148,6 +148,12 @@ const norm = (t) =>
   await p.click('tbody tr >> nth=0');
   await p.waitForTimeout(1200);
   await shot('programs_status');
+  // v3.0 P6: 스크립트 실행 결과(출력)
+  await p.click('tbody tr:has-text("합성 디스크 정리 점검") strong');
+  await p.waitForTimeout(1200);
+  await p.click('.script-output summary');
+  await p.waitForTimeout(300);
+  await shot('programs_script');
 
   fs.writeFileSync(OUT, JSON.stringify({ snap, errs }, null, 1));
   console.log(`화면 ${Object.keys(snap).length}개 기록, 런타임 오류 ${errs.length}건`);

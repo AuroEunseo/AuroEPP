@@ -6,10 +6,11 @@ import { THEMES } from '../constants/themes';
 import { PasswordChangeForm } from '../components/PasswordChangeForm';
 import { AccountManager } from '../components/AccountManager';
 import { SecurityPanel } from '../components/SecurityPanel';
+import { TwoFactorPanel } from '../components/TwoFactorPanel';
 
 /** 5. 설정 (화면 테마 + 관리자 계정/비밀번호 + 콘솔 계정 관리 + Windows 시작 시 자동 실행) */
 export const SettingsPage: React.FC = () => {
-  const { theme, setTheme, username, role, logout, showToast } = useConsole();
+  const { theme, setTheme, username, role, logout, showToast, state } = useConsole();
   const { autoStart, toggleAutoStart } = useAutoStart(showToast);
 
   return (
@@ -73,9 +74,11 @@ export const SettingsPage: React.FC = () => {
         </div>
       </section>
 
+      <TwoFactorPanel onToast={showToast} />
+
       <SecurityPanel isAdmin={role === 'admin'} onToast={showToast} />
 
-      {role === 'admin' && <AccountManager currentUser={username} onToast={showToast} />}
+      {role === 'admin' && <AccountManager currentUser={username} onToast={showToast} rings={Object.keys(state.policies)} />}
 
       <section className="glass-card panel">
         <div className="panel-header">
