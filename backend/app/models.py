@@ -539,3 +539,40 @@ class DriverAction(Base):
     created_by = Column(String(64), default="")
     created_at = Column(Float, default=time.time, index=True)
     done_at = Column(Float, nullable=True)
+
+
+# ============================================================ v3.0 P5 하드웨어 자산
+class HwInv(Base):
+    """PC별 하드웨어 구성 (H1~H4). 집계·필터용 값은 열로, 전체는 JSON 으로 보관"""
+    __tablename__ = "hw_inv"
+
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), primary_key=True)
+    data_json = Column(Text, default="")
+    hash = Column(String(32), default="")
+    collected_at = Column(Float, nullable=True)
+    asset_key = Column(String(128), default="", index=True)  # 메인보드 S/N (없으면 BIOS S/N)
+    mfr = Column(String(128), default="")
+    model = Column(String(128), default="", index=True)
+    bios_version = Column(String(128), default="")
+    ram_gb = Column(Float, default=0)
+    disk_status = Column(String(16), default="unknown", index=True)  # ok | warning | unhealthy | unknown
+    tpm = Column(String(16), default="")       # 2.0 | 1.2 | off | none
+    secure_boot = Column(String(16), default="unknown")
+    bitlocker = Column(String(16), default="unknown")
+    win11 = Column(String(16), default="unknown", index=True)  # using | ready | not_ready | unknown
+
+
+class HwChange(Base):
+    """부품 변경 이력 (H3): RAM · 디스크 · 메인보드 · CPU · BIOS. 관리자·운영자가 확인 처리"""
+    __tablename__ = "hw_changes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    machine_id = Column(String(64), ForeignKey("agents.machine_id", ondelete="CASCADE"), index=True)
+    hostname = Column(String(128), default="")
+    kind = Column(String(16), default="")  # ram | disk | board | cpu | bios
+    before = Column(String(512), default="")
+    after = Column(String(512), default="")
+    detected_at = Column(Float, default=time.time, index=True)
+    acked_by = Column(String(64), default="")
+    acked_at = Column(Float, nullable=True)
+    note = Column(String(200), default="")

@@ -18,7 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, control_seq, drivers, packages, reg, reg_rules, usb, wu
+from . import accounts, control_seq, drivers, hardware, packages, reg, reg_rules, usb, wu
 from .guards import RequestGuardMiddleware
 from .catalog_sync import sync_catalog_database
 from .database import BASE_DIR, SessionLocal, get_db, secure_data_dir
@@ -315,6 +315,7 @@ def cleanup_old_records():
         reg.cleanup(db, now)
         usb.cleanup(db, now)
         drivers.cleanup(db, now)
+        hardware.cleanup(db, now)
         db.commit()
     accounts.purge_expired_sessions()
     # 보관 기간이 지난 DB 백업도 함께 정리 (서버를 오래 재시작하지 않아도 기간을 넘기지 않도록)
@@ -571,6 +572,7 @@ app.include_router(wu.router)
 app.include_router(reg.router)
 app.include_router(usb.router)
 app.include_router(drivers.router)
+app.include_router(hardware.router)
 
 
 # ==========================================
@@ -951,6 +953,8 @@ def agent_checkin(
     usb.ingest(db, agent, req, now)  # v3.0 P3: USB 사용 요청 · 오프라인 코드 사용 · 장치 판정 요약
     if req.drivers is not None:
         drivers.ingest(db, agent, req.drivers, now)  # v3.0 P4: 드라이버 인벤토리 · 문제 장치
+    if req.hw is not None:
+        hardware.ingest(db, agent, req.hw, now)  # v3.0 P5: 하드웨어 자산 · 부품 변경 · 디스크 경고
 
     for r in req.results:
         rtype = str(r.get("type"))
@@ -1692,7 +1696,7 @@ CMD_LABEL = {
     "pkg_install": "프로그램 설치", "pkg_uninstall": "프로그램 삭제",
     "wu_install": "업데이트 설치 작업", "wu_cancel": "업데이트 작업 취소",
     "reg_query": "레지스트리 값 조회",
-    "drv_scan": "드라이버 인벤토리 수집", "drv_rollback": "드라이버 롤백",
+    "drv_scan": "드라이버 인벤토리 수집", "drv_rollback": "드라이버 롤백", "hw_scan": "하드웨어 자산 수집",
 }
 
 

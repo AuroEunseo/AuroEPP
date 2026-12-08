@@ -95,6 +95,8 @@ class CheckinRequest(BaseModel):
     usb_state: Optional[Dict[str, Any]] = None
     # v3.0 P4: 드라이버 인벤토리 (해시가 바뀐 경우만 보냄)
     drivers: Optional[Dict[str, Any]] = None
+    # v3.0 P5: 하드웨어 자산 (해시가 바뀐 경우만 보냄)
+    hw: Optional[Dict[str, Any]] = None
 
 
 class LoginRequest(BaseModel):

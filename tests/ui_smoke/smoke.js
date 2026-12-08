@@ -50,6 +50,7 @@ const norm = (t) =>
     [sub('저장장치 정책'), 'device_storage'],
     [sub('파일 반출 기록'), 'device_logs'],
     [top('드라이버 관리'), 'drivers'],
+    [top('하드웨어 자산'), 'hardware'],
     [top('프로그램 관리'), 'programs'],
     [top('알림'), 'notifications'],
     [top('로그 관리'), 'logs'],
@@ -121,6 +122,15 @@ const norm = (t) =>
   await p.waitForTimeout(900);
   await shot('drivers_expand');
   for (const [label, key] of [['문제 장치', 'drivers_problems'], ['드라이버 배포', 'drivers_deploy'], ['버전 고정 · 롤백', 'drivers_pins']]) {
+    await p.click(`.chip:has-text("${label}")`);
+    await p.waitForTimeout(900);
+    await shot(key);
+  }
+
+  // v3.0 P5: 하드웨어 자산 — 디스크 건강 · 보안 상태·Win11 · 변경 이력
+  await p.click(top('하드웨어 자산'));
+  await p.waitForTimeout(800);
+  for (const [label, key] of [['디스크 건강', 'hw_disks'], ['보안 상태 · Win11', 'hw_security'], ['변경 이력', 'hw_changes']]) {
     await p.click(`.chip:has-text("${label}")`);
     await p.waitForTimeout(900);
     await shot(key);

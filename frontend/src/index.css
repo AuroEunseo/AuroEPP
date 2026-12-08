@@ -879,3 +879,9 @@ a.link:hover { text-decoration: underline; }
 .drv-sub-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--text-secondary); margin-bottom: 8px; }
 .drv-upload { padding: 10px 12px; border: 1px dashed var(--border-focus); border-radius: 10px; background: var(--bg-subcard); }
 .drv-pc-section { margin: 4px 0 18px; }
+
+/* v3.0 P5 하드웨어 자산 */
+.hw-row-on td { background: var(--accent-soft, rgba(59, 130, 246, 0.08)); }
+.hw-kv { display: grid; grid-template-columns: 64px 1fr; gap: 5px 10px; font-size: 12px; align-items: center; }
+.hw-kv > span:nth-child(odd) { color: var(--text-secondary); }
+.hw-kv b { font-weight: 600; }

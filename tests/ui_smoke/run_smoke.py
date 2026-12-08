@@ -230,6 +230,50 @@ def seed(srv_dir):
         dup = json.loads(r.read())
     call("/api/packages", {"upload_id": dup["upload_id"], "name": "합성 이더넷 드라이버", "version": "1.3.0.0",
                            "publisher": "합성 네트웍스"}, t)
+    # v3.0 P5 합성 데이터 (SYN-1~3 = 에이전트 1.8.0): 하드웨어 자산 보고. SYN-2 는 두 번 보고해 RAM 증설·디스크 교체
+    # (교체한 SSD 마모율 86% → 디스크 경고)·BIOS 업데이트를 감지, SYN-3 은 TPM 1.2·레거시 BIOS 로 Win11 요건 미충족
+    # (합성 모델·시리얼, 실제 장비 아님)
+    def hw(h, model, bios, board, ram, disks, tpm="2.0", sb="on", bl="on", build="26200", fails=()):
+        checks = [{"key": k, "label": l, "ok": l not in fails} for k, l in
+                  (("tpm", "TPM 2.0"), ("uefi", "UEFI · Secure Boot 지원"), ("ram", "메모리 4GB 이상"),
+                   ("disk", "디스크 64GB 이상"), ("cpu", "지원 CPU (Windows 호환성 평가)"))]
+        state = "using" if int(build) >= 22000 else ("not_ready" if fails else "ready")
+        return {"hash": h,
+                "system": {"mfr": "합성전자", "model": model, "serial": f"SYN-BIOS-{board[-4:]}", "bios_vendor": "SynBIOS",
+                           "bios_version": bios, "bios_date": "2026-01-10", "board_mfr": "합성전자",
+                           "board_product": f"{model}-MB", "board_serial": board,
+                           "os": "Microsoft Windows 11 Pro" if int(build) >= 22000 else "Microsoft Windows 10 Pro",
+                           "os_build": build, "firmware": "UEFI" if sb != "unsupported" else "Legacy"},
+                "cpu": {"name": "Synthetic CPU 8C @ 3.0GHz", "count": 1, "cores": 8, "threads": 16},
+                "ram": {"total_gb": float(sum(ram)), "slots": [{"slot": f"DIMM{i}", "gb": float(g), "mfr": "SynRAM",
+                                                                "part": f"SR{g}G", "serial": f"SYN-RAM-{board[-4:]}-{i}{g}",
+                                                                "speed": 3200} for i, g in enumerate(ram)]},
+                "disks": disks,
+                "security": {"tpm": {"present": True, "enabled": True, "activated": True, "version": tpm, "spec": tpm},
+                             "secure_boot": sb, "bitlocker": bl},
+                "win11": {"state": state, "checks": checks, "appraiser": []}}
+
+    def disk(model, serial, media, gb, wear, temp, hours, status="ok", why=""):
+        return {"model": model, "serial": serial, "media": media, "bus": "NVMe" if media == "SSD" else "SATA", "gb": gb,
+                "health": "Healthy", "wear": wear, "temp": temp, "hours": hours, "rerr": 0, "werr": 0,
+                "status": status, "why": why}
+    syn3 = {"X-Machine-ID": "SYN-3", "X-Agent-Token": "tok3" * 8}
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-01", "agent_ver": "1.8.0", "ack_supported": True, "hotfix": "KB5000001",
+                                 "hw": hw("syn-h1", "SynBook 14", "1.02", "SYN-MB-0001", [8, 8],
+                                          [disk("합성 NVMe 512", "SYN-NV-0001", "SSD", 512, 4, 38, 1820)])}, headers=syn1)
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-02", "agent_ver": "1.8.0", "ack_supported": True,
+                                 "hw": hw("syn-h2", "SynBook 14", "1.01", "SYN-MB-0002", [8],
+                                          [disk("합성 NVMe 256", "SYN-NV-0002", "SSD", 256, 12, 41, 6210)],
+                                          bl="off", build="19045")}, headers=syn2)
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-02", "agent_ver": "1.8.0", "ack_supported": True,
+                                 "hw": hw("syn-h2b", "SynBook 14", "1.02", "SYN-MB-0002", [8, 8],
+                                          [disk("합성 SSD 1TB (중고)", "SYN-SS-0102", "SSD", 1000, 86, 44, 21400, "warning",
+                                                "마모율 86%")], bl="off", build="19045")}, headers=syn2)
+    call("/api/agents/checkin", {"hostname": "PC-SAMPLE-03", "agent_ver": "1.8.0", "ack_supported": True, "hotfix": "KB5000001",
+                                 "hw": hw("syn-h3", "SynDesk 7", "A07", "SYN-MB-0003", [4, 4],
+                                          [disk("합성 HDD 1TB", "SYN-HD-0003", "HDD", 1000, None, 36, 30950)],
+                                          tpm="1.2", sb="unsupported", bl="off", build="19045",
+                                          fails=("TPM 2.0", "UEFI · Secure Boot 지원"))}, headers=syn3)
     call("/api/auth/logout", {}, t)
     # 로그인 시 '콘솔 시작 검색'이 온라인 PC를 대상으로 하도록 마지막 통신 시각을 현재로
     c = sqlite3.connect(os.path.join(srv_dir, "aurora_enterprise.db"))

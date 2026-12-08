@@ -5,6 +5,7 @@ import { WuJobBadge, WU_CANCELLABLE } from './updates/WuJobBadge';
 import { RegPcSection } from './registry/RegPcSection';
 import { UsbPcSection } from './usb/UsbPcSection';
 import { DriverPcSection } from './drivers/DriverPcSection';
+import { HardwarePcSection } from './hardware/HardwarePcSection';
 import { useConsole } from '../context/ConsoleContext';
 import { apiFetch, errorMessage } from '../api';
 import { DeploymentBadge } from './programs/DeploymentBadge';
@@ -548,6 +549,9 @@ export const AgentDrawer: React.FC<Props> = ({ agent, onClose, onRefresh }) => {
         {detail && <UsbPcSection machineId={agent.machine_id} refreshKey={detail} />}
 
         {/* v3.0 P4: 드라이버 — 문제 장치 · 타사 드라이버 · 고정 · 롤백 */}
+        {/* v3.0 P5: 하드웨어 — 자산 정보 · 디스크 건강 · 보안 상태 · 부품 변경 */}
+        {detail && <HardwarePcSection machineId={agent.machine_id} refreshKey={detail} />}
+
         {detail && <DriverPcSection machineId={agent.machine_id} refreshKey={detail} />}
 
         {/* v3.0 P2: 레지스트리 정책 준수 현황 + PC 전용 정책 */}

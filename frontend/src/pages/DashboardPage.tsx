@@ -17,10 +17,12 @@ export const DashboardPage: React.FC = () => {
   const isOnline = (a: Agent) => isAgentOnline(a, state.now);
   const [dev, setDev] = useState<any>(null);
   const [drv, setDrv] = useState<any>(null); // v3.0 P4 드라이버 요약 (문제 장치)
+  const [hw, setHw] = useState<any>(null); // v3.0 P5 하드웨어 요약 (디스크 경고)
   const [setupTodo, setSetupTodo] = useState<string[]>([]);
   useEffect(() => {
     apiFetch('/device-security/summary').then(setDev).catch(() => setDev(null));
     apiFetch('/drivers/summary').then(setDrv).catch(() => setDrv(null));
+    apiFetch('/hardware/summary').then(setHw).catch(() => setHw(null));
   }, [lastRefreshed]);
   useEffect(() => {
     apiFetch<{ setup_incomplete?: string[] }>('/security/status')
@@ -163,6 +165,13 @@ export const DashboardPage: React.FC = () => {
                 <span className="l">문제 장치 (드라이버)</span>
                 <span className="v" style={{ color: drv.problems ? '#f43f5e' : 'var(--text-primary)' }}>{drv.problems}개</span>
                 <span className="s">{drv.problems ? `PC ${drv.problem_pcs}대 · ` : ''}고정 {drv.pins}건{drv.pin_drift ? ` · 고정과 다름 ${drv.pin_drift}` : ''}</span>
+              </div>
+            )}
+            {hw && (
+              <div className="mini-stat" onClick={() => navigate('hardware')}>
+                <span className="l">디스크 경고 (하드웨어)</span>
+                <span className="v" style={{ color: hw.disk_warn + hw.disk_bad ? '#f43f5e' : 'var(--text-primary)' }}>{hw.disk_warn + hw.disk_bad}대</span>
+                <span className="s">{hw.disk_bad ? `위험 ${hw.disk_bad} · ` : ''}부품 변경 미확인 {hw.changes_open}건</span>
               </div>
             )}
             <div className="mini-stat" onClick={() => navigate('device-file-logs')}>

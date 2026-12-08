@@ -28,6 +28,7 @@ import wu_jobs
 import reg_engine
 import usb_control
 import wmi_inv
+import hw_inv
 import user_pipe
 from wua_engine import (
     NOWIN,
@@ -36,7 +37,7 @@ from wua_engine import (
     enforce_updates,
 )
 
-AGENT_VER = "1.7.0"  # electron-agent/package.json 의 version 과 맞춰 관리
+AGENT_VER = "1.8.0"  # electron-agent/package.json 의 version 과 맞춰 관리
 CHECKIN_INTERVAL = 20
 # Windows Update 검색은 무거운 작업(CPU·네트워크)이라 주기적으로 하지 않는다.
 # 검색 시점: ① 콘솔이 요청할 때(콘솔 첫 접속 시 자동 1회, [업데이트 다시 검색] 버튼, PC별 [즉시 스캔])
@@ -69,6 +70,9 @@ USB_ALERT_REPEAT = 600        # 같은 변조 보고 최소 간격
 DRV_STATE_FILE = os.path.join(DATA_DIR, "drv_state.json")  # 드라이버 인벤토리 마지막 전송 해시·수집 시각 (v3.0 P4)
 DRV_SCAN_INTERVAL = 24 * 3600  # 드라이버 인벤토리 정기 수집 (하루 1회 + 요청 시 + 설치·롤백 후)
 DRV_FIRST_DELAY = 180         # 서비스 시작 직후 부하를 피해 첫 수집을 늦춘다
+HW_STATE_FILE = os.path.join(DATA_DIR, "hw_state.json")  # 하드웨어 자산 마지막 전송 해시·수집 시각 (v3.0 P5)
+HW_SCAN_INTERVAL = 24 * 3600  # 하드웨어 자산 정기 수집 (하루 1회 + 요청 시)
+HW_FIRST_DELAY = 240          # 드라이버 수집과 겹치지 않게 시작 4분 뒤 첫 수집
 
 # 트레이 '진행 중인 작업'에 보여줄 Windows 업데이트 작업 이름 (이력 조회는 표시하지 않음)
 WU_TASK_TITLE = {
@@ -152,6 +156,10 @@ class AgentWorker:
         self.drv_pending: dict | None = None
         self.drv_event = threading.Event()
         self.drv_state = self._load_drv_state()
+        # 하드웨어 자산 (v3.0 P5)
+        self.hw_pending: dict | None = None
+        self.hw_event = threading.Event()
+        self.hw_state = self._load_json_state(HW_STATE_FILE)
         wua_com.set_driver_pins([p.get("hwid") for p in pkg_engine.load_control_state().get("dpins") or []
                                  if isinstance(p, dict)])
         self.pending_report: dict | None = None
@@ -897,6 +905,62 @@ class AgentWorker:
         self.drv_event.set()  # 결과를 인벤토리로 다시 확인
         self.wake_event.set()
 
+    # ------------------------------------------------------------------
+    # 하드웨어 자산 (v3.0 P5): 디스크 건강 · 보안 상태 · Win11 준비도 · 부품 정보
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _load_json_state(path: str) -> dict:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_hw_state(self):
+        try:
+            tmp = HW_STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.hw_state, f)
+            os.replace(tmp, HW_STATE_FILE)
+        except OSError:
+            pass
+
+    def _hw_scan(self, reason: str) -> dict | None:
+        t0 = time.time()
+        inv = hw_inv.collect()
+        if inv is None:
+            return None
+        self.hw_state["last_scan"] = time.time()
+        self._save_hw_state()
+        warn = [d for d in inv["disks"] if d["status"] in ("warning", "unhealthy")]
+        if inv["hash"] != self.hw_state.get("sent_hash"):
+            with self.lock:
+                self.hw_pending = inv
+            self.wake_event.set()
+            log.info("하드웨어 자산 수집 (%s, %.1f초): 디스크 %d · 경고 %d · Win11 %s → 변경분 보고", reason,
+                     time.time() - t0, len(inv["disks"]), len(warn), inv["win11"]["state"])
+        else:
+            log.info("하드웨어 자산 수집 (%s, %.1f초): 변경 없음 (보고 생략)", reason, time.time() - t0)
+        return inv
+
+    def _hw_loop(self):
+        if sys.platform != "win32":
+            return
+        first = True
+        while not self.stop_event.is_set():
+            last = float(self.hw_state.get("last_scan") or 0)
+            wait = max(HW_FIRST_DELAY if first else 5, last + HW_SCAN_INTERVAL - time.time()) if last else HW_FIRST_DELAY
+            first = False
+            fired = self.hw_event.wait(max(1.0, wait))
+            if self.stop_event.is_set():
+                break
+            self.hw_event.clear()
+            try:
+                self._hw_scan("요청" if fired else "정기")
+            except Exception:  # noqa: BLE001
+                log.exception("하드웨어 자산 수집 오류")
+
     def _apply_security_log_size(self, mb):
         """콘솔 설정의 보안 로그 최대 크기 적용 (작을 때만 늘림). 같은 실패는 한 번만 보고"""
         try:
@@ -1182,6 +1246,8 @@ class AgentWorker:
             self._enqueue_job("history_full")
         elif ctype == "drv_scan":
             self.drv_event.set()
+        elif ctype == "hw_scan":
+            self.hw_event.set()
         elif ctype == "drv_rollback":
             threading.Thread(target=self._drv_rollback, args=(cpayload,), daemon=True).start()
         elif ctype == "reg_rollback":
@@ -1235,6 +1301,7 @@ class AgentWorker:
         threading.Thread(target=self._reg_guard_loop, name="AuroEPP-RegGuard", daemon=True).start()
         threading.Thread(target=self._usb_guard_loop, name="AuroEPP-UsbGuard", daemon=True).start()
         threading.Thread(target=self._drv_loop, name="AuroEPP-DriverInv", daemon=True).start()
+        threading.Thread(target=self._hw_loop, name="AuroEPP-HwInv", daemon=True).start()
         user_pipe.serve(self.stop_event, self._pipe_handler)
         endpoint_telemetry.start_event_monitor(self.stop_event, self._queue_endpoint_events)
         if sys.platform == "win32":
@@ -1319,8 +1386,12 @@ class AgentWorker:
                     "board_serial": hw_specs.get("board_serial", ""),
                     "ack_supported": True,
                     "acks": ack_payload,
-                    "caps": ["wu_job", "urules", "mwin", "reg2", "usb2", "drv"],
+                    "caps": ["wu_job", "urules", "mwin", "reg2", "usb2", "drv", "hw"],
                 }
+                with self.lock:
+                    hw_payload = self.hw_pending
+                if hw_payload is not None:
+                    body["hw"] = hw_payload
                 with self.lock:
                     drv_payload = self.drv_pending
                 if drv_payload is not None:
@@ -1435,6 +1506,12 @@ class AgentWorker:
                             self._save_usb_requests_locked()
                     if usb_off_payload:
                         self.usb.mark_reported({g["id"] for g in usb_off_payload})
+                    if hw_payload is not None:
+                        with self.lock:
+                            if self.hw_pending is hw_payload:
+                                self.hw_pending = None
+                        self.hw_state["sent_hash"] = hw_payload["hash"]
+                        self._save_hw_state()
                     if drv_payload is not None:
                         with self.lock:
                             if self.drv_pending is drv_payload:

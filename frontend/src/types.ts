@@ -403,6 +403,7 @@ export type MenuKey =
   | 'device-usb-policy'
   | 'device-file-logs'
   | 'drivers'
+  | 'hardware'
   | 'programs'
   | 'logs'
   | 'logs-filtered'

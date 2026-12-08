@@ -16,6 +16,7 @@ import { FilteredLogsPage } from './pages/FilteredLogsPage';
 import { UsbStoragePolicyPage } from './pages/UsbStoragePolicyPage';
 import { DeviceLogsPage } from './pages/DeviceLogsPage';
 import { DriversPage } from './pages/DriversPage';
+import { HardwareAssetsPage } from './pages/HardwareAssetsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { useToast } from './hooks/useToast';
 import { useTheme } from './hooks/useTheme';
@@ -36,6 +37,7 @@ const PAGES: Record<MenuKey, React.ReactNode> = {
   'device-usb-policy': <UsbStoragePolicyPage />,
   'device-file-logs': <DeviceLogsPage />,
   drivers: <DriversPage />,
+  hardware: <HardwareAssetsPage />,
   programs: <ProgramsPage />,
   notifications: <NotificationsPage />,
   logs: <LogsPage />,
